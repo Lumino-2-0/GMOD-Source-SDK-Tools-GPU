@@ -60,17 +60,21 @@ bool		g_bLowPriority = false;
 //           the first ray that gets through.
 //   Pass 2: retry unresolved pairs from large portals facing smaller openings.
 //   Pass 3: dense pass (Halton points spread over the whole portal surface) on the pairs
-//           pass 1 could not prove. Its point count (up to 128 per portal) comes from a
+//           not yet proven visible. Its point count (up to 128 per portal) comes from a
 //           work budget that only depends on the map: max( 600 M ray-units, 1/8 of the
 //           work of pass 1 ). Fine on small maps, light or skipped on huge maps.
 //           Almost every pair left at this point is hidden, so every ray is cast
 //           (EXHAUSTIVE): the GPU can then spread the rays of a pair over many warps.
-static const GPUPassConfig	g_Passes[3] = {
+//   Pass 4: retry openings behind an aligned intermediate portal, preserving earlier results.
+//   Pass 5: aim oblique sightlines through nearby openings toward unresolved portals.
+static const GPUPassConfig	g_Passes[5] = {
 	{ 4, RAY_FLAG_EXTEND | RAY_FLAG_MIRROR, 5, 0.0f, 0.0f },
 	{ 4, RAY_FLAG_EXTEND | RAY_FLAG_MIRROR | RAY_FLAG_GUIDED, 5, 0.0f, 0.0f },
 	{ 128, RAY_FLAG_EXTEND | RAY_FLAG_HALTON | RAY_FLAG_MIRROR | RAY_FLAG_EXHAUSTIVE | RAY_FLAG_AUTO, 0, 0.125f, 600.0f },
+	{ 4, RAY_FLAG_EXTEND | RAY_FLAG_MIRROR | RAY_FLAG_GUIDED | RAY_FLAG_BRIDGED, 5, 0.0f, 0.0f },
+	{ 4, RAY_FLAG_EXTEND | RAY_FLAG_MIRROR | RAY_FLAG_GUIDED | RAY_FLAG_AIMED, 5, 0.0f, 0.0f },
 };
-static const int	g_NumPasses = 3;
+static const int	g_NumPasses = 5;
 
 bool		g_bRayGpuOnly = false;
 bool		g_bRayNoGpu = false;
@@ -422,9 +426,9 @@ void CalcVis (void)
 	}
 
 		
-	// "Optimized" = one-way links removed by the cross-check, not the PVS size. The GPU PVS
-	// is symmetric by construction (mirrored pairs), so this number would always be 0 there:
-	// it is only shown in CPU mode (or with -debug). "PVS final" is printed in every mode.
+	// "Optimized" counts one-way links removed by the cross-check, not the PVS size.
+	// Portal mirroring does not guarantee cluster symmetry after the flood clamp.
+	// Show that diagnostic only in CPU mode or with -debug; always print "PVS final".
 	if ( !g_bGpuFlowUsed || g_bVisDebug )
 		Msg ("Optimized: %d visible clusters (%.2f%%)\n", count, count*100.0/totalvis);
 	const double finalLinks = (double)totalvis - (double)count;
@@ -1099,10 +1103,10 @@ void PrintUsage( int argc, char **argv )
 		"  (default)       : Raycast flow on every engine at once: the main GPU (CUDA on\n"
 		"                    NVIDIA, else OpenCL), other GPUs such as an integrated GPU\n"
 		"                    (OpenCL), and the CPU threads (AVX2 when available). Work is\n"
-		"                    shared dynamically; every engine computes the same rays, so\n"
-		"                    the PVS is identical on every machine and every run.\n"
-		"                    Pass 1 = vertex rings, pass 2 = dense sampling on the pairs\n"
-		"                    pass 1 could not prove (point count set by the map size).\n"
+		"                    shared dynamically; every engine uses the same sampling\n"
+		"                    and computes the same rays regardless of work allocation.\n"
+		"                    Ring and opening-guided rays, a map-budgeted dense pass,\n"
+		"                    then intermediate and opening-aimed retries.\n"
 		"  -gpuonly        : GPUs only (no CPU ray threads).\n"
 		"  -nogpu          : CPU ray threads only (same PVS, slower).\n"
 		"  -opencl         : Main GPU through OpenCL (NVIDIA, AMD, Intel)\n"

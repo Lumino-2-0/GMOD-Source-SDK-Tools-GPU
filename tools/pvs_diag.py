@@ -9,7 +9,8 @@ def lump(d, i):
     return off, ln, ver
 
 def load(path):
-    d = open(path, 'rb').read()
+    with open(path, 'rb') as source:
+        d = source.read()
     o, l, _ = lump(d, 1)
     planes = [struct.unpack_from('<ffff', d, o + k * 20) for k in range(l // 20)]
     o, l, _ = lump(d, 5)
@@ -49,7 +50,8 @@ def pvs(vis, cl):
     return nc, out
 
 def portals(prt):
-    lines = open(prt).read().splitlines()
+    with open(prt) as source:
+        lines = source.read().splitlines()
     np_ = int(lines[2]); res = []
     for ln in lines[3:3 + np_]:
         p = ln.split()

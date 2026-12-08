@@ -84,44 +84,58 @@ vvis_gpu.exe [options] ma_carte.bsp
 | `-noupdate` | Pas de vérification de mise à jour au démarrage (aussi `VVIS_GPU_NOUPDATE=1`) |
 
 Le principe : au lieu du `RecursiveLeafFlow` de Valve, on tire des rayons d'un portail à
-l'autre à travers les leafs. Si un rayon passe, la paire est visible. Par défaut il y a deux
+l'autre à travers les leafs. Si un rayon passe, la paire est visible. Par défaut il y a cinq
 passes :
 
 1. **Anneaux** : le centre du portail plus des anneaux vers ses coins, on s'arrête au premier
    rayon qui passe.
-2. **Échantillonnage dense** sur les paires que la première passe n'a pas pu prouver, en
+2. **Échantillonnage guidé par les ouvertures** : les paires non résolues des grands portails
+   situés près de petites ouvertures sont retestées avec des points projetés depuis ces
+   ouvertures. Cela améliore les vues à travers les portes et fenêtres sans densifier toute la carte.
+3. **Échantillonnage dense** sur les paires que les passes précédentes n'ont pas pu prouver, en
    tirant tous les rayons. Le nombre de points (jusqu'à 128 par portail) vient d'un budget de
    travail qui ne dépend que de la carte (au moins 600 M rayons, ou 1/8 de la première
    passe) : complet sur les petites cartes, léger ou sauté sur les énormes, donc le temps de
    compilation reste proche de celui de la première passe.
+4. **Échantillonnage derrière un portail intermédiaire** : les paires restantes sont retestées
+   lorsqu'une petite ouverture se trouve derrière un autre portail aligné. Les nouveaux points
+   sont utilisés après les autres passes pour préserver leurs résultats.
+5. **Rayons dirigés vers l'ouverture** : une ligne passant par une petite ouverture est projetée
+   sur le portail source. Cela aide à trouver les vues obliques très étroites à travers plusieurs
+   ouvertures sans élargir systématiquement le PVS.
 
 Les rayons ne peuvent pas frôler les bords des portails, les points restent légèrement à
-l'intérieur des coins, et le résultat est limité au `portalflood` : un rayon ne peut plus
-« fuir » par le coin d'un mur.
+l'intérieur des coins et le résultat est limité au `portalflood`. Ces précautions réduisent
+les fausses visibilités, mais l'échantillonnage reste une approximation et ne garantit pas de
+trouver toutes les paires visibles.
 
-**Le même PVS partout.** Rien ne dépend de la vitesse de la machine : les rayons sont tirés par
-groupes fixes de 32 et tous les moteurs (CUDA, OpenCL, CPU SSE2/AVX2) exécutent le même code,
-donc une carte donne un PVS identique à l'octet près sur n'importe quel PC, quel que soit le
-mélange de moteurs. C'est pour ça que `-final` a disparu : il n'y a qu'une précision, la
-meilleure qu'on peut se permettre.
+**PVS reproductible.** L'échantillonnage ne dépend pas de la vitesse de la machine : les rayons
+sont tirés par groupes fixes de 32 et tous les moteurs utilisent le même algorithme. CUDA,
+OpenCL et les CPU SSE2/AVX2 ont donné des résultats identiques à l'octet près sur les cartes
+testées. C'est pour ça que `-final` a disparu : il n'y a qu'un niveau de précision fixe.
 
 **Tous les moteurs ensemble.** Le travail est découpé en petits lots que les GPU et les threads
 CPU prennent dès qu'ils ont fini, donc un GPU rapide fait l'essentiel et personne n'attend. Le
 GPU répartit les rayons de chaque paire sur un warp entier (et sur plusieurs warps pendant la
-passe dense), et garde deux lots en vol, donc sa charge reste à 100 %.
+passe dense), et garde deux lots en vol pour réduire les temps d'attente. La charge peut
+néanmoins varier selon la carte et le matériel.
 
 Comparé au VVIS de Valve (`-cpu`), sur mes cartes de test le GPU ne rend jamais visible une
 paire que le CPU cache, et il n'en rate que quelques-unes derrière des ouvertures très étroites
 (paires de clusters manquantes par rapport au CPU) :
 
-| Carte | v0.1 | v0.2 |
-|---|---|---|
-| `campaign_1` | 92 | 8 |
-| `gm_teste_vvis` | 2968 | 806 |
+| Carte | v0.1 | v0.2 | Version actuelle |
+|---|---|---|---|
+| `campaign_1` | 92 | 8 | 8 |
+| `gm_teste_vvis` | 2968 | 806 | 720 |
 
 Sur `gm_kindercity_night` (7 019 clusters, RTX 4090 + Ryzen 9 7900X), le raycast prend environ
 6 s et tout VVIS environ 10 s (environ 43 s pour la v0.1). Si tu vois un trou dans la carte,
 ouvre une issue avec la position (`getpos`).
+
+Sur la version ultérieure de Kindercity utilisée pour le test (9 130 clusters), les passes
+guidées retrouvent les lignes de vue contrôlées derrière les portes et la fenêtre. La compilation
+complète prend environ 23 s sur RTX 4090 ; le PVS final est de 20,17 %.
 
 À la fin, tous les modes (GPU, `-cpu`, `-fast`) affichent la même ligne `PVS final: x%.` : la
 part de la carte visible depuis un cluster moyen (plus c'est bas, plus on cache). Sur
@@ -131,6 +145,19 @@ vérification finale, pas la taille du PVS : le GPU ne l'affiche qu'avec `-debug
 
 La console est en couleurs, avec une bannière en ASCII art et une seule barre de progression
 `PortalFlow_RayGPU` (texte simple si la sortie est redirigée, et dans le `.log`).
+
+**Tests de non-régression :** après compilation du lanceur, lance `python tests\vvis_visibility_test.py`.
+Le script compare les moteurs et le résultat CPU de Valve sur `map_test_vis` ; les tests aux
+coordonnées de Kindercity s'exécutent si son BSP et son PRT sont présents dans
+`map_test\Kindercity` (ou si `VVIS_KINDERCITY_BSP` désigne le BSP). `VVIS_TEST_EXE` permet de
+tester un autre exécutable.
+Les tests C++ des points guidés peuvent aussi être compilés depuis une invite développeur
+Visual Studio x64 :
+
+```bat
+cl /nologo /std:c++14 /EHsc /fp:precise /Isrc\utils\vvis tests\vvis_guided_samples_test.cpp src\utils\vvis\flow_cpu_ray.cpp /Fe:vvis_guided_samples_test.exe
+.\vvis_guided_samples_test.exe
+```
 
 **Mises à jour :** au démarrage, `vvis_gpu.exe` regarde les
 [tags GitHub](https://github.com/Lumino-2-0/GMOD-Source-SDK-Tools-GPU/tags). Si un tag est plus

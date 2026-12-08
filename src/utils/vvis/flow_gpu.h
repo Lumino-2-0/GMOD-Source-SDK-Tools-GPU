@@ -16,7 +16,7 @@
 
 // --- GPUPortal ----------------------------------------------------------------
 // Flat copy of a portal_t: plane, destination leaf, bounding sphere and
-// location of the winding vertices in the winding_pts array.
+// locations of winding vertices and optional guided samples in winding_pts.
 // Only 4-byte fields, so the structure has the same layout on the CPU, in
 // CUDA and in OpenCL C. Do not change the field order.
 
@@ -31,6 +31,10 @@ typedef struct
 	int    winding_count;
 	int    guide_start;
 	int    guide_count;
+	int    bridge_guide_start;
+	int    bridge_guide_count;
+	int    aim_guide_start;
+	int    aim_guide_count;
 	int    nummightsee;
 } GPUPortal;
 
@@ -49,7 +53,7 @@ typedef struct
 bool GPU_Init( void );
 void GPU_Shutdown( void );
 // One raycast pass.
-//   flags    : RAY_FLAG_* below.
+//   flags    : RAY_FLAG_* below. GUIDED uses ring samples plus opening-derived points.
 //   samples  : without HALTON, cap on the vertices used per ring; with HALTON,
 //              number of points spread over the whole portal surface.
 //   ringmask : enabled rings (without HALTON): bit 0 = 90 %, bit 1 = 50 %,
@@ -83,9 +87,14 @@ bool GPU_RunPortalFlowRaycast( int sorted_portal_count, const GPUPassConfig *pas
 #define RAY_FLAG_AUTO       16
 // Retry rays using samples projected from smaller portals in adjacent leaves.
 #define RAY_FLAG_GUIDED     32
+// Select samples from openings behind an aligned intermediate portal.
+#define RAY_FLAG_BRIDGED    64
+// Aim through a neighboring opening and project the ray onto the source portal.
+#define RAY_FLAG_AIMED      128
 
-// Limit the extra samples per physical portal, shared by both directions.
-#define RAY_MAX_GUIDES      8
+// Limit the samples in each set per physical portal, shared by both directions.
+#define RAY_MAX_GUIDE_OPENINGS 8
+#define RAY_MAX_GUIDES         16
 
 // Engine selection (vvis.cpp options): -gpuonly disables the CPU ray engine,
 // -nogpu uses only the CPU ray engine.

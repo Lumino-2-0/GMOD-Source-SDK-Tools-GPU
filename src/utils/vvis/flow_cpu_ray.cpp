@@ -91,6 +91,115 @@ static float PortalArea( const GPUPortal &portal, const float *points )
 	return fabsf( area ) * 0.5f;
 }
 
+struct GuideCandidates
+{
+	float areas[RAY_MAX_GUIDE_OPENINGS];
+	float centers[RAY_MAX_GUIDE_OPENINGS][3];
+	int openings[RAY_MAX_GUIDE_OPENINGS];
+	int count;
+};
+
+static bool ProjectInsidePortal( const GPUPortal &portal, const float position[3],
+	const float *points, const float *edges, float projected[3] )
+{
+	const float d = position[0] * portal.plane_normal[0] + position[1] * portal.plane_normal[1] +
+		position[2] * portal.plane_normal[2] - portal.plane_dist;
+	if ( fabsf( d ) <= 0.01f )
+		return false;
+	for ( int axis = 0; axis < 3; axis++ )
+		projected[axis] = position[axis] - d * portal.plane_normal[axis];
+	return FlowCpuSSE2::PointInWinding( points, edges, &portal, projected ) != 0;
+}
+
+static void AddGuideCandidate( const GPUPortal &source, const GPUPortal &opening, int index,
+	float sourceArea, float area, const float *points, const float *edges, GuideCandidates &candidates )
+{
+	if ( area <= 0.0f || area >= sourceArea * 0.25f )
+		return;
+	float point[3];
+	if ( !ProjectInsidePortal( source, opening.origin, points, edges, point ) )
+		return;
+	for ( int g = 0; g < candidates.count; g++ )
+	{
+		const float x = point[0] - candidates.centers[g][0], y = point[1] - candidates.centers[g][1], z = point[2] - candidates.centers[g][2];
+		if ( x*x + y*y + z*z < 0.0001f )
+			return;
+	}
+	int pos = 0;
+	while ( pos < candidates.count && candidates.areas[pos] <= area )
+		pos++;
+	if ( pos == RAY_MAX_GUIDE_OPENINGS )
+		return;
+	if ( candidates.count < RAY_MAX_GUIDE_OPENINGS )
+		candidates.count++;
+	for ( int g = candidates.count - 1; g > pos; g-- )
+	{
+		candidates.areas[g] = candidates.areas[g-1];
+		candidates.openings[g] = candidates.openings[g-1];
+		memcpy( candidates.centers[g], candidates.centers[g-1], sizeof( candidates.centers[g] ) );
+	}
+	candidates.areas[pos] = area;
+	candidates.openings[pos] = index;
+	memcpy( candidates.centers[pos], point, sizeof( point ) );
+}
+
+static int AppendGuideSamples( const GPUPortal &source, const GPUPortal *portals,
+	const GuideCandidates &candidates, float *points, const float *edges, int firstPoint, bool aimed )
+{
+	int next = firstPoint;
+	for ( int g = 0; g < candidates.count; g++, next++ )
+	{
+		const float *center = aimed ? portals[candidates.openings[g]].origin : candidates.centers[g];
+		memcpy( points + (size_t)next * 3, center, sizeof( candidates.centers[g] ) );
+	}
+
+	// Aim points near the opening's edges also cover narrow oblique sightlines.
+	for ( int level = 0; level < ( aimed ? 2 : 1 ) && next - firstPoint < RAY_MAX_GUIDES; level++ )
+	{
+		for ( int feature = 0; feature < 8 && next - firstPoint < RAY_MAX_GUIDES; feature++ )
+		{
+			for ( int g = 0; g < candidates.count && next - firstPoint < RAY_MAX_GUIDES; g++ )
+			{
+				const GPUPortal &opening = portals[candidates.openings[g]];
+				const int vertex = feature & 3;
+				if ( vertex >= opening.winding_count )
+					continue;
+				const float *w = points + (size_t)opening.winding_start * 3;
+				const int other = ( vertex + 1 ) % opening.winding_count;
+				float point[3];
+				const float inset = aimed && level == 0 ? 0.995f : 0.9f;
+				for ( int axis = 0; axis < 3; axis++ )
+				{
+					const float edgePoint = feature < 4 ? ( w[vertex*3+axis] + w[other*3+axis] ) * 0.5f : w[vertex*3+axis];
+					point[axis] = opening.origin[axis] + inset * ( edgePoint - opening.origin[axis] );
+				}
+				if ( !aimed )
+				{
+					const float d = point[0] * source.plane_normal[0] + point[1] * source.plane_normal[1] +
+						point[2] * source.plane_normal[2] - source.plane_dist;
+					for ( int axis = 0; axis < 3; axis++ )
+						point[axis] -= d * source.plane_normal[axis];
+				}
+				if ( !FlowCpuSSE2::PointInWinding( points, edges, aimed ? &opening : &source, point ) )
+					continue;
+				bool duplicate = false;
+				for ( int p = firstPoint; p < next; p++ )
+				{
+					const float x = point[0] - points[p*3], y = point[1] - points[p*3+1], z = point[2] - points[p*3+2];
+					if ( x*x + y*y + z*z < 0.0001f )
+						duplicate = true;
+				}
+				if ( !duplicate )
+				{
+					memcpy( points + (size_t)next * 3, point, sizeof( point ) );
+					next++;
+				}
+			}
+		}
+	}
+	return next - firstPoint;
+}
+
 int FlowCPU_BuildPortalGuides( GPUPortal *portals, int numPortals, const GPULeaf *leafs,
 	int numLeafs, const int *leafPortals, float *points, const float *edges, int firstPoint )
 {
@@ -99,9 +208,7 @@ int FlowCPU_BuildPortalGuides( GPUPortal *portals, int numPortals, const GPULeaf
 	{
 		GPUPortal &source = portals[i];
 		const float sourceArea = PortalArea( source, points );
-		float areas[RAY_MAX_GUIDES];
-		float guides[RAY_MAX_GUIDES][3];
-		int count = 0;
+		GuideCandidates direct = {}, bridged = {};
 		for ( int side = 0; side < 2 && sourceArea > 0.0f; side++ )
 		{
 			const int leaf = portals[i + side].leaf;
@@ -117,47 +224,50 @@ int FlowCPU_BuildPortalGuides( GPUPortal *portals, int numPortals, const GPULeaf
 					continue;
 				const GPUPortal &neighbor = portals[q];
 				const float area = PortalArea( neighbor, points );
-				if ( area <= 0.0f || area >= sourceArea * 0.25f )
+				if ( area <= 0.0f )
 					continue;
-				const float d = neighbor.origin[0] * source.plane_normal[0] +
-					neighbor.origin[1] * source.plane_normal[1] +
-					neighbor.origin[2] * source.plane_normal[2] - source.plane_dist;
-				if ( fabsf( d ) <= 0.01f )
+				AddGuideCandidate( source, neighbor, q, sourceArea, area, points, edges, direct );
+
+				// A parallel BSP split can separate the large source portal from the doorway.
+				const float alignment = source.plane_normal[0] * neighbor.plane_normal[0] +
+					source.plane_normal[1] * neighbor.plane_normal[1] + source.plane_normal[2] * neighbor.plane_normal[2];
+				const float distance = neighbor.origin[0] * source.plane_normal[0] +
+					neighbor.origin[1] * source.plane_normal[1] + neighbor.origin[2] * source.plane_normal[2] - source.plane_dist;
+				if ( fabsf( alignment ) < 0.75f || fabsf( distance ) <= 0.01f )
 					continue;
-				float point[3];
-				for ( int axis = 0; axis < 3; axis++ )
-					point[axis] = neighbor.origin[axis] - d * source.plane_normal[axis];
-				if ( !FlowCpuSSE2::PointInWinding( points, edges, &source, point ) )
-					continue;
-				bool duplicate = false;
-				for ( int g = 0; g < count; g++ )
+				const int nextLeaf = neighbor.leaf;
+				if ( nextLeaf < 0 || nextLeaf >= numLeafs )
+					return -1;
+				const GPULeaf &next = leafs[nextLeaf];
+				for ( int j = 0; j < next.portals_count; j++ )
 				{
-					const float x = point[0] - guides[g][0], y = point[1] - guides[g][1], z = point[2] - guides[g][2];
-					if ( x*x + y*y + z*z < 0.0001f )
-						duplicate = true;
+					const int r = leafPortals[next.portals_start + j];
+					if ( r < 0 || r >= numPortals )
+						return -1;
+					if ( ( r >> 1 ) == ( i >> 1 ) || ( r >> 1 ) == ( q >> 1 ) )
+						continue;
+					const GPUPortal &opening = portals[r];
+					const float openingArea = PortalArea( opening, points );
+					if ( openingArea <= 0.0f || openingArea >= sourceArea * 0.25f )
+						continue;
+					float intermediate[3];
+					if ( ProjectInsidePortal( neighbor, opening.origin, points, edges, intermediate ) )
+						AddGuideCandidate( source, opening, r, sourceArea, openingArea, points, edges, bridged );
 				}
-				if ( duplicate )
-					continue;
-				int pos = 0;
-				while ( pos < count && areas[pos] <= area )
-					pos++;
-				if ( pos == RAY_MAX_GUIDES )
-					continue;
-				if ( count < RAY_MAX_GUIDES )
-					count++;
-				for ( int g = count - 1; g > pos; g-- )
-				{
-					areas[g] = areas[g-1];
-					memcpy( guides[g], guides[g-1], sizeof( guides[g] ) );
-				}
-				areas[pos] = area;
-				memcpy( guides[pos], point, sizeof( point ) );
 			}
 		}
 		portals[i].guide_start = portals[i+1].guide_start = next;
-		portals[i].guide_count = portals[i+1].guide_count = count;
-		for ( int g = 0; g < count; g++, next++ )
-			memcpy( points + (size_t)next * 3, guides[g], sizeof( guides[g] ) );
+		const int directCount = AppendGuideSamples( source, portals, direct, points, edges, next, false );
+		portals[i].guide_count = portals[i+1].guide_count = directCount;
+		next += directCount;
+		portals[i].bridge_guide_start = portals[i+1].bridge_guide_start = next;
+		const int bridgeCount = AppendGuideSamples( source, portals, bridged, points, edges, next, false );
+		portals[i].bridge_guide_count = portals[i+1].bridge_guide_count = bridgeCount;
+		next += bridgeCount;
+		portals[i].aim_guide_start = portals[i+1].aim_guide_start = next;
+		const int aimCount = AppendGuideSamples( source, portals, direct, points, edges, next, true );
+		portals[i].aim_guide_count = portals[i+1].aim_guide_count = aimCount;
+		next += aimCount;
 	}
 	return next - firstPoint;
 }

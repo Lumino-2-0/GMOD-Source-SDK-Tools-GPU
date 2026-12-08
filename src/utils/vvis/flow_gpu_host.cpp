@@ -1345,7 +1345,10 @@ static bool RunPass( const WorkUnit *units, int numUnits, unsigned long long pas
 //
 //   candidates   = portalflood
 //   pass 0       : test candidates              -> vis0
-//   pass 1       : test candidates and not vis0 -> vis1
+//   guided pass  : retry unresolved rows that have projected opening points
+//   dense pass   : test the remaining candidates within a map-based budget
+//   bridged pass : retry unresolved rows using openings behind a second portal
+//   aimed pass   : retry oblique sightlines directed through nearby openings
 //   result       = vis0 OR vis1 ...
 //
 // A pass never removes visibility, it can only add more. The work of every pass is
@@ -1417,7 +1420,25 @@ bool GPU_RunPortalFlowRaycast( int sorted_portal_count, const GPUPassConfig *pas
 		return false;
 	GPUPassConfig passes[16];
 	for ( int k = 0; k < numPasses; k++ )
+	{
 		passes[k] = passCfgIn[k];
+		if ( ( passes[k].flags & RAY_FLAG_GUIDED ) &&
+			( passes[k].flags & ( RAY_FLAG_HALTON | RAY_FLAG_EXHAUSTIVE | RAY_FLAG_AUTO ) ) )
+		{
+			Warning( "[VVIS GPU] Guided sampling cannot be combined with dense-pass flags.\n" );
+			return false;
+		}
+		if ( ( passes[k].flags & ( RAY_FLAG_BRIDGED | RAY_FLAG_AIMED ) ) && !( passes[k].flags & RAY_FLAG_GUIDED ) )
+		{
+			Warning( "[VVIS GPU] Extended opening samples require guided sampling.\n" );
+			return false;
+		}
+		if ( ( passes[k].flags & RAY_FLAG_BRIDGED ) && ( passes[k].flags & RAY_FLAG_AIMED ) )
+		{
+			Warning( "[VVIS GPU] Intermediate and aimed opening samples cannot be combined.\n" );
+			return false;
+		}
+	}
 
 	// Outside -debug: a single bar for all passes.
 	float passWeight[16], totalWeight = 0.0f;
@@ -1433,7 +1454,7 @@ bool GPU_RunPortalFlowRaycast( int sorted_portal_count, const GPUPassConfig *pas
 		if ( portals[i].winding )
 			totalWindingPts += portals[i].winding->numpoints;
 	const int windingAlloc = totalWindingPts > 0 ? totalWindingPts : 1;
-	const int pointAlloc = windingAlloc + ( numPortals / 2 ) * RAY_MAX_GUIDES;
+	const int pointAlloc = windingAlloc + ( numPortals / 2 ) * RAY_MAX_GUIDES * 3;
 
 	GPUPortal *hPortals = (GPUPortal *)calloc( numPortals > 0 ? numPortals : 1, sizeof( GPUPortal ) );
 	float *hWindingPts = (float *)calloc( (size_t)pointAlloc * 3, sizeof( float ) );
@@ -1509,6 +1530,11 @@ bool GPU_RunPortalFlowRaycast( int sorted_portal_count, const GPUPassConfig *pas
 	const size_t visBytes = (size_t)numPortals * portalbytes;
 	const size_t visAlloc = visBytes > 0 ? ( visBytes + 3 ) & ~(size_t)3 : 4;
 	unsigned char *hFlood = (unsigned char *)calloc( visAlloc, 1 );
+	if ( !hFlood )
+	{
+		free( hPortals ); free( hWindingPts ); free( hEdges ); free( hLeafs ); free( hLeafPortals );
+		return false;
+	}
 	for ( int i = 0; i < numPortals; i++ )
 		if ( portals[i].portalflood )
 			memcpy( hFlood + (size_t)i * portalbytes, portals[i].portalflood, portalbytes );
@@ -1607,7 +1633,9 @@ bool GPU_RunPortalFlowRaycast( int sorted_portal_count, const GPUPassConfig *pas
 			for ( int src = 0; src < numPortals; src++ )
 			{
 				const size_t row = (size_t)src * portalbytes;
-				if ( ( passFlags & RAY_FLAG_GUIDED ) && !hPortals[src].guide_count )
+				const int guides = ( passFlags & RAY_FLAG_AIMED ) ? hPortals[src].aim_guide_count :
+					( passFlags & RAY_FLAG_BRIDGED ) ? hPortals[src].bridge_guide_count : hPortals[src].guide_count;
+				if ( ( passFlags & RAY_FLAG_GUIDED ) && !guides )
 					memset( hFlood + row, 0, portalbytes );
 				else
 					for ( int b = 0; b < portalbytes; b++ )
@@ -1643,6 +1671,10 @@ bool GPU_RunPortalFlowRaycast( int sorted_portal_count, const GPUPassConfig *pas
 		{
 			if ( passFlags & RAY_FLAG_HALTON )
 				Msg( "[VVIS GPU] Pass %d/%d : dense sampling, %d points/portal, %llu candidate pairs%s...\n", pass + 1, numPasses, samples, (unsigned long long)candBits, ( passFlags & RAY_FLAG_EXHAUSTIVE ) ? ", all rays" : "" );
+			else if ( passFlags & RAY_FLAG_AIMED )
+				Msg( "[VVIS GPU] Pass %d/%d : opening-aimed sampling, %llu candidate pairs...\n", pass + 1, numPasses, (unsigned long long)candBits );
+			else if ( passFlags & RAY_FLAG_BRIDGED )
+				Msg( "[VVIS GPU] Pass %d/%d : intermediate-opening sampling, %llu candidate pairs...\n", pass + 1, numPasses, (unsigned long long)candBits );
 			else if ( passFlags & RAY_FLAG_GUIDED )
 				Msg( "[VVIS GPU] Pass %d/%d : opening-guided sampling, %llu candidate pairs...\n", pass + 1, numPasses, (unsigned long long)candBits );
 			else

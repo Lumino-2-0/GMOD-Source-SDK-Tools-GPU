@@ -82,41 +82,54 @@ vvis_gpu.exe [options] my_map.bsp
 | `-noupdate` | Skip the update check at startup (also `VVIS_GPU_NOUPDATE=1`) |
 
 The idea: instead of Valve's `RecursiveLeafFlow`, rays are shot from one portal to another
-through the leafs. If one ray gets through, the pair is visible. By default there are two
+through the leafs. If one ray gets through, the pair is visible. By default there are five
 passes:
 
 1. **Rings**: the centre of the portal plus rings towards its corners, stopping at the first
    ray that gets through.
-2. **Dense sampling** on the pairs the first pass could not prove, every ray cast. The number
+2. **Opening-guided sampling** retries unresolved pairs from large portals facing much smaller
+   neighboring openings. Points projected from those openings help rays find sightlines through
+   doors and windows without densifying every portal on the map.
+3. **Dense sampling** on the pairs the preceding passes could not prove, every ray cast. The number
    of points (up to 128 per portal) comes from a work budget that only depends on the map
    (at least 600 M rays, or 1/8 of the first pass): full on small maps, light or skipped on
    huge ones, so compile time stays close to the first pass.
+4. **Intermediate-portal sampling** retries remaining pairs when a small opening lies beyond
+   another aligned portal. It uses a separate set of points after the previous passes, so their
+   visibility results are preserved.
+5. **Opening-aimed rays** project a line through a small opening onto the source portal. This
+   helps find narrow, oblique sightlines through multiple openings without enlarging every PVS.
 
 Rays may not graze portal edges, samples stay slightly inside the portal corners, and the
-result is clamped to `portalflood`, so a ray can't "leak" through the corner of a wall.
+result is clamped to `portalflood`. These precautions reduce false visibility, but sampling
+is still an approximation and cannot guarantee that every visible pair is found.
 
-**Same PVS everywhere.** Nothing depends on the speed of the machine: rays are cast in fixed
-groups of 32 and every engine (CUDA, OpenCL, CPU SSE2/AVX2) runs the same code, so a map
-gives a byte-identical PVS on any PC, with any mix of engines. That's why `-final` is gone:
-there is one precision, the best one we can afford.
+**Reproducible PVS.** Sampling does not depend on machine speed: rays are cast in fixed groups
+of 32 and every engine uses the same algorithm. CUDA, OpenCL and CPU SSE2/AVX2 produced
+byte-identical results on the tested maps. That's why `-final` is gone: there is one fixed
+precision level.
 
 **All engines together.** The work is cut into small batches that the GPUs and the CPU
 threads pick up as they finish, so a fast GPU does most of the work and nothing waits. The GPU
 spreads the rays of each pair over a whole warp (and over many warps in the dense pass), and
-keeps two batches in flight, so its load stays at 100 %.
+keeps two batches in flight to reduce idle time. GPU load can still vary by map and hardware.
 
 Compared with Valve's VVIS (`-cpu`), on my test maps the GPU never marks as visible a pair that
 the CPU hides, and it misses only a few pairs behind very narrow openings (cluster pairs
 missing compared with the CPU):
 
-| Map | v0.1 | v0.2 |
-|---|---|---|
-| `campaign_1` | 92 | 8 |
-| `gm_teste_vvis` | 2968 | 806 |
+| Map | v0.1 | v0.2 | Current build |
+|---|---|---|---|
+| `campaign_1` | 92 | 8 | 8 |
+| `gm_teste_vvis` | 2968 | 806 | 720 |
 
 On `gm_kindercity_night` (7,019 clusters, RTX 4090 + Ryzen 9 7900X) the raycast takes about
 6 s and the whole VVIS about 10 s (about 43 s for v0.1). If you ever see a hole in the world,
 please open an issue with the position (`getpos`).
+
+On the later 9,130-cluster Kindercity test map, the guided passes restored sampled sightlines
+through the reported doors and window. The full VVIS took about 23 s on the RTX 4090; the final
+PVS was 20.17%.
 
 At the end, every mode (GPU, `-cpu`, `-fast`) prints the same `PVS final: x%.` line: the share
 of the map visible from an average cluster (lower means more culling). On `campaign_1`: GPU
@@ -126,6 +139,17 @@ prints it with `-debug`.
 
 The console output is in color with an ASCII-art banner and a single `PortalFlow_RayGPU`
 progress bar (plain text when redirected, and in the `.log`).
+
+**Regression tests:** after building the launcher, run `python tests\vvis_visibility_test.py`.
+It compares ray engines and Valve's CPU result on `map_test_vis`; the Kindercity coordinate
+tests run when its BSP and PRT are present in `map_test\Kindercity` (or when
+`VVIS_KINDERCITY_BSP` points to the BSP). Set `VVIS_TEST_EXE` to test another executable.
+The standalone guide-geometry checks can also be run from an x64 Visual Studio developer prompt:
+
+```bat
+cl /nologo /std:c++14 /EHsc /fp:precise /Isrc\utils\vvis tests\vvis_guided_samples_test.cpp src\utils\vvis\flow_cpu_ray.cpp /Fe:vvis_guided_samples_test.exe
+.\vvis_guided_samples_test.exe
+```
 
 **Updates:** at startup `vvis_gpu.exe` checks the
 [GitHub tags](https://github.com/Lumino-2-0/GMOD-Source-SDK-Tools-GPU/tags). If a tag is newer
