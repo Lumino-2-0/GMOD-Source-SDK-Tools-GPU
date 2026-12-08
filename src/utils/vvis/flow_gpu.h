@@ -29,8 +29,8 @@ typedef struct
 	float  radius;
 	int    winding_start;
 	int    winding_count;
-	int    portalflood_offset;
-	int    status;
+	int    guide_start;
+	int    guide_count;
 	int    nummightsee;
 } GPUPortal;
 
@@ -81,6 +81,11 @@ bool GPU_RunPortalFlowRaycast( int sorted_portal_count, const GPUPassConfig *pas
 // same on every machine. Small maps get a fine dense pass, very large maps a light
 // one (or none, below 6 points).
 #define RAY_FLAG_AUTO       16
+// Retry rays using samples projected from smaller portals in adjacent leaves.
+#define RAY_FLAG_GUIDED     32
+
+// Limit the extra samples per physical portal, shared by both directions.
+#define RAY_MAX_GUIDES      8
 
 // Engine selection (vvis.cpp options): -gpuonly disables the CPU ray engine,
 // -nogpu uses only the CPU ray engine.

@@ -32,6 +32,7 @@ static const char g_szRaycastKernelSource[] = R"CLC(
 #define RAY_FLAG_EXHAUSTIVE 2
 #define RAY_FLAG_HALTON     4
 #define RAY_FLAG_MIRROR     8
+#define RAY_FLAG_GUIDED     32
 #define RAY_T_INF           1.0e30f
 
 typedef struct
@@ -43,8 +44,8 @@ typedef struct
 	float  radius;
 	int    winding_start;
 	int    winding_count;
-	int    portalflood_offset;
-	int    status;
+	int    guide_start;
+	int    guide_count;
 	int    nummightsee;
 } GPUPortal;
 
@@ -231,6 +232,32 @@ void RayPoint( __global const float *winding_pts, __global const GPUPortal *gp, 
 	else PortalInsetSample( winding_pts, gp, c, nv, ringmask, s, out );
 }
 
+void RayGuidePoint( __global const float *points, __global const GPUPortal *portal, int index, float out[3] )
+{
+	__global const float *point = points + (size_t)( portal->guide_start + index ) * 3;
+	out[0] = point[0]; out[1] = point[1]; out[2] = point[2];
+}
+
+void RayGuidedPoints( __global const float *points, __global const GPUPortal *sp, __global const GPUPortal *dp,
+	const float cs[3], const float cd[3], int nvs, int nvd, int ss, int sd, int ringmask, int r, float a[3], float b[3] )
+{
+	const int gs = sp->guide_count, gd = dp->guide_count;
+	const int first = gs * ( sd + gd );
+	if ( r < first )
+	{
+		const int si = r / ( sd + gd ), di = r % ( sd + gd );
+		RayGuidePoint( points, sp, si, a );
+		if ( di < sd ) RayPoint( points, dp, cd, nvd, ringmask, 0, di, b );
+		else RayGuidePoint( points, dp, di - sd, b );
+	}
+	else
+	{
+		r -= first;
+		RayPoint( points, sp, cs, nvs, ringmask, 0, r / gd, a );
+		RayGuidePoint( points, dp, r % gd, b );
+	}
+}
+
 // 1 work-item = 1 index of the range [start, end) of the pair index space. The 32 items
 // of a work-group list the candidate pairs among their indices, then cast the rays of
 // each pair together: item l casts ray base + l of each group. Every item reaches every
@@ -302,7 +329,8 @@ void RaycastStabKernel(
 		const int nrings = popcount( (uint)ringmask );
 		const int ss = halton ? samples_per_portal : 1 + nrings * nvs;
 		const int sd = halton ? samples_per_portal : 1 + nrings * nvd;
-		const int total = ss * sd;
+		const int guided = ( flags & RAY_FLAG_GUIDED ) != 0;
+		const int total = guided ? sp->guide_count * ( sd + dp->guide_count ) + ss * dp->guide_count : ss * sd;
 		int rbegin = 0, rend = total;
 		if ( !stop_on_hit )
 		{
@@ -320,10 +348,15 @@ void RaycastStabKernel(
 			const int r = base + lid;
 			if ( r < rend )
 			{
-				const int si = r / sd, di = r - si * sd;
 				float a[3], b[3];
-				RayPoint( winding_pts, sp, cs, nvs, ringmask, halton, si, a );
-				RayPoint( winding_pts, dp, cd, nvd, ringmask, halton, di, b );
+				if ( guided )
+					RayGuidedPoints( winding_pts, sp, dp, cs, cd, nvs, nvd, ss, sd, ringmask, r, a, b );
+				else
+				{
+					const int si = r / sd, di = r - si * sd;
+					RayPoint( winding_pts, sp, cs, nvs, ringmask, halton, si, a );
+					RayPoint( winding_pts, dp, cd, nvd, ringmask, halton, di, b );
+				}
 				if ( WalkStabbingLine( portals, leafs, num_leafs, leaf_portals, winding_pts, winding_edges,
 						portalvis_words, portalbytes, max_steps, flags, src, dst, a, b ) )
 					groupHit[slot] = 1;

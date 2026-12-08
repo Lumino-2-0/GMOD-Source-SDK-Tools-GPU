@@ -58,17 +58,19 @@ bool		g_bLowPriority = false;
 // same for a given map, whatever the hardware:
 //   Pass 1: ring pass, center + rings of points towards the winding vertices; stops at
 //           the first ray that gets through.
-//   Pass 2: dense pass (Halton points spread over the whole portal surface) on the pairs
+//   Pass 2: retry unresolved pairs from large portals facing smaller openings.
+//   Pass 3: dense pass (Halton points spread over the whole portal surface) on the pairs
 //           pass 1 could not prove. Its point count (up to 128 per portal) comes from a
 //           work budget that only depends on the map: max( 600 M ray-units, 1/8 of the
 //           work of pass 1 ). Fine on small maps, light or skipped on huge maps.
 //           Almost every pair left at this point is hidden, so every ray is cast
 //           (EXHAUSTIVE): the GPU can then spread the rays of a pair over many warps.
-static const GPUPassConfig	g_Passes[2] = {
+static const GPUPassConfig	g_Passes[3] = {
 	{ 4, RAY_FLAG_EXTEND | RAY_FLAG_MIRROR, 5, 0.0f, 0.0f },
+	{ 4, RAY_FLAG_EXTEND | RAY_FLAG_MIRROR | RAY_FLAG_GUIDED, 5, 0.0f, 0.0f },
 	{ 128, RAY_FLAG_EXTEND | RAY_FLAG_HALTON | RAY_FLAG_MIRROR | RAY_FLAG_EXHAUSTIVE | RAY_FLAG_AUTO, 0, 0.125f, 600.0f },
 };
-static const int	g_NumPasses = 2;
+static const int	g_NumPasses = 3;
 
 bool		g_bRayGpuOnly = false;
 bool		g_bRayNoGpu = false;
@@ -411,7 +413,6 @@ void CalcVis (void)
 	{
 		ClusterMerge( i );
 	}
-
 
 	int count = 0;
 	// Now crosscheck each leaf's vis and compress

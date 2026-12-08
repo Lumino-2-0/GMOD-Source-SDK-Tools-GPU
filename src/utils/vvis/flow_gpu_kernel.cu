@@ -83,6 +83,7 @@ static __forceinline int RayPopc32( unsigned int v )
 #define RAY_FLAG_EXHAUSTIVE 2
 #define RAY_FLAG_HALTON     4
 #define RAY_FLAG_MIRROR     8
+#define RAY_FLAG_GUIDED     32
 #endif
 
 #ifdef __CUDACC__
@@ -95,8 +96,8 @@ typedef struct
 	float  radius;
 	int    winding_start;
 	int    winding_count;
-	int    portalflood_offset;
-	int    status;
+	int    guide_start;
+	int    guide_count;
 	int    nummightsee;
 } GPUPortal;
 
@@ -330,7 +331,7 @@ RAY_FN int RayPairIsCandidate( const unsigned char *portalflood, int num_portals
 typedef struct
 {
 	float cs[3], cd[3];
-	int nvs, nvd, ss, sd, halton;
+	int nvs, nvd, ss, sd, gs, gd, halton;
 } RayPairSetup;
 
 RAY_FN void RayPairInit( const float *winding_pts, const GPUPortal *sp, const GPUPortal *dp,
@@ -344,6 +345,8 @@ RAY_FN void RayPairInit( const float *winding_pts, const GPUPortal *sp, const GP
 	const int nrings = RAY_POPC( (unsigned int)ringmask );
 	ps->ss = ps->halton ? samples_per_portal : 1 + nrings * ps->nvs;
 	ps->sd = ps->halton ? samples_per_portal : 1 + nrings * ps->nvd;
+	ps->gs = sp->guide_count;
+	ps->gd = dp->guide_count;
 }
 
 RAY_FN void RaySrcPoint( const float *winding_pts, const GPUPortal *sp, const RayPairSetup *ps, int ringmask, int si, float a[3] )
@@ -356,6 +359,38 @@ RAY_FN void RayDstPoint( const float *winding_pts, const GPUPortal *dp, const Ra
 {
 	if ( ps->halton ) PortalHaltonSample( winding_pts, dp, di + 1, b );
 	else PortalInsetSample( winding_pts, dp, ps->cd, ps->nvd, ringmask, di, b );
+}
+
+RAY_FN int RayPairCount( const RayPairSetup *ps, int flags )
+{
+	return ( flags & RAY_FLAG_GUIDED ) ? ps->gs * ( ps->sd + ps->gd ) + ps->ss * ps->gd : ps->ss * ps->sd;
+}
+
+RAY_FN void RayGuidePoint( const float *points, const GPUPortal *portal, int index, float out[3] )
+{
+	const float *point = points + (size_t)( portal->guide_start + index ) * 3;
+	out[0] = point[0]; out[1] = point[1]; out[2] = point[2];
+}
+
+// Every guided ray has at least one endpoint at a projected opening; ordinary
+// ring-to-ring rays were already tested in the preceding pass.
+RAY_FN void RayGuidedPoints( const float *points, const GPUPortal *sp, const GPUPortal *dp,
+	const RayPairSetup *ps, int ringmask, int r, float a[3], float b[3] )
+{
+	const int first = ps->gs * ( ps->sd + ps->gd );
+	if ( r < first )
+	{
+		const int si = r / ( ps->sd + ps->gd ), di = r % ( ps->sd + ps->gd );
+		RayGuidePoint( points, sp, si, a );
+		if ( di < ps->sd ) RayDstPoint( points, dp, ps, ringmask, di, b );
+		else RayGuidePoint( points, dp, di - ps->sd, b );
+	}
+	else
+	{
+		r -= first;
+		RaySrcPoint( points, sp, ps, ringmask, r / ps->gd, a );
+		RayGuidePoint( points, dp, r % ps->gd, b );
+	}
 }
 
 // Casts the rays of one candidate pair, one after the other (CPU engine); returns 1 if
@@ -376,7 +411,7 @@ RAY_FN int RaycastPair(
 
 	RayPairSetup ps;
 	RayPairInit( winding_pts, sp, dp, samples_per_portal, flags, ringmask, &ps );
-	const int total = ps.ss * ps.sd;
+	const int total = RayPairCount( &ps, flags );
 	unsigned long long rays = 0, walked = 0;
 	int visible = 0;
 	const int stop_on_hit = !( flags & RAY_FLAG_EXHAUSTIVE );
@@ -387,14 +422,19 @@ RAY_FN int RaycastPair(
 		const int rend = base + RAY_GROUP < total ? base + RAY_GROUP : total;
 		for ( int r = base; r < rend; ++r )
 		{
-			const int si = r / ps.sd, di = r - si * ps.sd;
-			if ( si != lastSi )
-			{
-				RaySrcPoint( winding_pts, sp, &ps, ringmask, si, a );
-				lastSi = si;
-			}
 			float b[3];
-			RayDstPoint( winding_pts, dp, &ps, ringmask, di, b );
+			if ( flags & RAY_FLAG_GUIDED )
+				RayGuidedPoints( winding_pts, sp, dp, &ps, ringmask, r, a, b );
+			else
+			{
+				const int si = r / ps.sd, di = r - si * ps.sd;
+				if ( si != lastSi )
+				{
+					RaySrcPoint( winding_pts, sp, &ps, ringmask, si, a );
+					lastSi = si;
+				}
+				RayDstPoint( winding_pts, dp, &ps, ringmask, di, b );
+			}
 			int steps = 0;
 			++rays;
 			const int hit = WalkStabbingLine( portals, leafs, num_leafs, leaf_portals, winding_pts, winding_edges,
@@ -429,7 +469,7 @@ __device__ void RaycastPairWarp(
 		return;
 	RayPairSetup ps;
 	RayPairInit( winding_pts, sp, dp, samples_per_portal, flags, ringmask, &ps );
-	const int total = ps.ss * ps.sd;
+	const int total = RayPairCount( &ps, flags );
 	const int stop_on_hit = !( flags & RAY_FLAG_EXHAUSTIVE );
 	int rbegin = 0, rend = total;
 	if ( !stop_on_hit )
@@ -447,10 +487,15 @@ __device__ void RaycastPairWarp(
 		int hit = 0;
 		if ( r < rend )
 		{
-			const int si = r / ps.sd, di = r - si * ps.sd;
 			float a[3], b[3];
-			RaySrcPoint( winding_pts, sp, &ps, ringmask, si, a );
-			RayDstPoint( winding_pts, dp, &ps, ringmask, di, b );
+			if ( flags & RAY_FLAG_GUIDED )
+				RayGuidedPoints( winding_pts, sp, dp, &ps, ringmask, r, a, b );
+			else
+			{
+				const int si = r / ps.sd, di = r - si * ps.sd;
+				RaySrcPoint( winding_pts, sp, &ps, ringmask, si, a );
+				RayDstPoint( winding_pts, dp, &ps, ringmask, di, b );
+			}
 			int steps = 0;
 			hit = WalkStabbingLine( portals, leafs, num_leafs, leaf_portals, winding_pts, winding_edges,
 				portalvis_words, portalbytes, max_steps, flags, src, dst, a, b, &steps );

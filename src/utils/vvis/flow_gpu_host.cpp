@@ -1419,11 +1419,11 @@ bool GPU_RunPortalFlowRaycast( int sorted_portal_count, const GPUPassConfig *pas
 	for ( int k = 0; k < numPasses; k++ )
 		passes[k] = passCfgIn[k];
 
-	// Outside -debug: a single bar for all passes. An auto dense pass weighs ~1/4 of a pass.
+	// Outside -debug: a single bar for all passes.
 	float passWeight[16], totalWeight = 0.0f;
 	for ( int k = 0; k < numPasses; k++ )
 	{
-		passWeight[k] = ( passes[k].flags & RAY_FLAG_AUTO ) ? 0.25f : 1.0f;
+		passWeight[k] = ( passes[k].flags & ( RAY_FLAG_AUTO | RAY_FLAG_GUIDED ) ) ? 0.25f : 1.0f;
 		totalWeight += passWeight[k];
 	}
 
@@ -1433,10 +1433,16 @@ bool GPU_RunPortalFlowRaycast( int sorted_portal_count, const GPUPassConfig *pas
 		if ( portals[i].winding )
 			totalWindingPts += portals[i].winding->numpoints;
 	const int windingAlloc = totalWindingPts > 0 ? totalWindingPts : 1;
+	const int pointAlloc = windingAlloc + ( numPortals / 2 ) * RAY_MAX_GUIDES;
 
 	GPUPortal *hPortals = (GPUPortal *)calloc( numPortals > 0 ? numPortals : 1, sizeof( GPUPortal ) );
-	float *hWindingPts = (float *)calloc( (size_t)windingAlloc * 3, sizeof( float ) );
+	float *hWindingPts = (float *)calloc( (size_t)pointAlloc * 3, sizeof( float ) );
 	float *hEdges = (float *)calloc( (size_t)windingAlloc * 4, sizeof( float ) );
+	if ( !hPortals || !hWindingPts || !hEdges )
+	{
+		free( hPortals ); free( hWindingPts ); free( hEdges );
+		return false;
+	}
 
 	int wpt = 0;
 	for ( int i = 0; i < numPortals; i++ )
@@ -1452,8 +1458,6 @@ bool GPU_RunPortalFlowRaycast( int sorted_portal_count, const GPUPassConfig *pas
 		gp.origin[1]          = p->origin[1];
 		gp.origin[2]          = p->origin[2];
 		gp.radius             = p->radius;
-		gp.portalflood_offset = 0;
-		gp.status             = (int)p->status;
 		gp.nummightsee        = p->nummightsee;
 		gp.winding_start      = wpt;
 		gp.winding_count      = 0;
@@ -1478,6 +1482,11 @@ bool GPU_RunPortalFlowRaycast( int sorted_portal_count, const GPUPassConfig *pas
 
 	GPULeaf *hLeafs = (GPULeaf *)calloc( portalclusters > 0 ? portalclusters : 1, sizeof( GPULeaf ) );
 	int *hLeafPortals = (int *)calloc( totalLeafPortals > 0 ? totalLeafPortals : 1, sizeof( int ) );
+	if ( !hLeafs || !hLeafPortals )
+	{
+		free( hPortals ); free( hWindingPts ); free( hEdges ); free( hLeafs ); free( hLeafPortals );
+		return false;
+	}
 	int lp = 0;
 	for ( int l = 0; l < portalclusters; l++ )
 	{
@@ -1485,6 +1494,14 @@ bool GPU_RunPortalFlowRaycast( int sorted_portal_count, const GPUPassConfig *pas
 		hLeafs[l].portals_count = leafs[l].portals.Count();
 		for ( int k = 0; k < leafs[l].portals.Count(); k++ )
 			hLeafPortals[lp++] = (int)( leafs[l].portals[k] - portals );
+	}
+	const int guidePoints = FlowCPU_BuildPortalGuides( hPortals, numPortals, hLeafs, portalclusters,
+		hLeafPortals, hWindingPts, hEdges, wpt );
+	if ( guidePoints < 0 )
+	{
+		Warning( "[VVIS GPU] Invalid portal topology while preparing guided samples.\n" );
+		free( hPortals ); free( hWindingPts ); free( hEdges ); free( hLeafs ); free( hLeafPortals );
+		return false;
 	}
 
 	// -- 3. portalflood -------------------------------------------------------------
@@ -1512,7 +1529,7 @@ bool GPU_RunPortalFlowRaycast( int sorted_portal_count, const GPUPassConfig *pas
 	s_scene.portals = hPortals;          s_scene.portalsBytes = sizeof( GPUPortal ) * ( numPortals > 0 ? numPortals : 1 );
 	s_scene.leafs = hLeafs;              s_scene.leafsBytes = sizeof( GPULeaf ) * ( portalclusters > 0 ? portalclusters : 1 );
 	s_scene.leafPortals = hLeafPortals;  s_scene.leafPortalsBytes = sizeof( int ) * ( totalLeafPortals > 0 ? totalLeafPortals : 1 );
-	s_scene.winding = hWindingPts;       s_scene.windingBytes = sizeof( float ) * 3 * windingAlloc;
+	s_scene.winding = hWindingPts;       s_scene.windingBytes = sizeof( float ) * 3 * ( wpt + guidePoints > 0 ? wpt + guidePoints : 1 );
 	s_scene.edges = hEdges;              s_scene.edgesBytes = sizeof( float ) * 4 * windingAlloc;
 	s_scene.flood = hFlood;
 	s_scene.vis = hPortalvis;
@@ -1539,6 +1556,7 @@ bool GPU_RunPortalFlowRaycast( int sorted_portal_count, const GPUPassConfig *pas
 	const bool gpuUsed = AnyGpuAlive();
 	if ( g_bVisDebug )
 	{
+		Msg( "[VVIS GPU] Prepared %d opening-guided sample points.\n", guidePoints );
 		Msg( "[VVIS GPU] Engines:" );
 		for ( int i = 0; i < s_numEngines; i++ )
 			if ( s_engines[i]->type != ENGINE_CPU && !s_engines[i]->dead )
@@ -1586,8 +1604,15 @@ bool GPU_RunPortalFlowRaycast( int sorted_portal_count, const GPUPassConfig *pas
 		}
 		if ( pass > 0 )
 		{
-			for ( size_t b = 0; b < visAlloc; b++ )
-				hFlood[b] = hFloodOrig[b] & ~hAccum[b];
+			for ( int src = 0; src < numPortals; src++ )
+			{
+				const size_t row = (size_t)src * portalbytes;
+				if ( ( passFlags & RAY_FLAG_GUIDED ) && !hPortals[src].guide_count )
+					memset( hFlood + row, 0, portalbytes );
+				else
+					for ( int b = 0; b < portalbytes; b++ )
+						hFlood[row + b] = hFloodOrig[row + b] & ~hAccum[row + b];
+			}
 		}
 		const size_t candBits = PopCountBytes( hFlood, visAlloc );
 		if ( passFlags & RAY_FLAG_AUTO )
@@ -1612,11 +1637,14 @@ bool GPU_RunPortalFlowRaycast( int sorted_portal_count, const GPUPassConfig *pas
 			samples = n;
 		}
 		const double pts = PassPoints( samples, passFlags, passRings );
-		prevWork = (double)candBits * pts * pts;
+		if ( !( passFlags & RAY_FLAG_GUIDED ) )
+			prevWork = (double)candBits * pts * pts;
 		if ( g_bVisDebug )
 		{
 			if ( passFlags & RAY_FLAG_HALTON )
 				Msg( "[VVIS GPU] Pass %d/%d : dense sampling, %d points/portal, %llu candidate pairs%s...\n", pass + 1, numPasses, samples, (unsigned long long)candBits, ( passFlags & RAY_FLAG_EXHAUSTIVE ) ? ", all rays" : "" );
+			else if ( passFlags & RAY_FLAG_GUIDED )
+				Msg( "[VVIS GPU] Pass %d/%d : opening-guided sampling, %llu candidate pairs...\n", pass + 1, numPasses, (unsigned long long)candBits );
 			else
 				Msg( "[VVIS GPU] Pass %d/%d : rings, samples=%d, %llu candidate pairs...\n", pass + 1, numPasses, samples, (unsigned long long)candBits );
 			char prefix[64];

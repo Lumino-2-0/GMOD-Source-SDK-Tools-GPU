@@ -42,3 +42,7 @@ FlowCPU_RaycastRangeFn FlowCPU_GetRaycastRange( bool *pbAVX2 );
 // Computed once here (IEEE /fp:precise) and read by every engine.
 void FlowCPU_BuildEdgeTable( const GPUPortal *portals, int numPortals, const float *windingPts,
 	float edgeEps, float *outEdges );
+
+// Append samples projected from smaller neighboring portals after the winding vertices.
+int FlowCPU_BuildPortalGuides( GPUPortal *portals, int numPortals, const GPULeaf *leafs,
+	int numLeafs, const int *leafPortals, float *windingPts, const float *windingEdges, int firstPoint );
