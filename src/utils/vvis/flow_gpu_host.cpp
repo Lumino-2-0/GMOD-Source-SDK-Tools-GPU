@@ -1349,6 +1349,7 @@ static bool RunPass( const WorkUnit *units, int numUnits, unsigned long long pas
 //   dense pass   : test the remaining candidates within a map-based budget
 //   bridged pass : retry unresolved rows using openings behind a second portal
 //   aimed pass   : retry oblique sightlines directed through nearby openings
+//   chain pass   : aim through openings beyond several wide portal splits
 //   result       = vis0 OR vis1 ...
 //
 // A pass never removes visibility, it can only add more. The work of every pass is
@@ -1438,6 +1439,11 @@ bool GPU_RunPortalFlowRaycast( int sorted_portal_count, const GPUPassConfig *pas
 			Warning( "[VVIS GPU] Intermediate and aimed opening samples cannot be combined.\n" );
 			return false;
 		}
+		if ( ( passes[k].flags & RAY_FLAG_CHAIN ) && !( passes[k].flags & RAY_FLAG_AIMED ) )
+		{
+			Warning( "[VVIS GPU] Portal-chain sampling requires opening-aimed sampling.\n" );
+			return false;
+		}
 	}
 
 	// Outside -debug: a single bar for all passes.
@@ -1454,7 +1460,7 @@ bool GPU_RunPortalFlowRaycast( int sorted_portal_count, const GPUPassConfig *pas
 		if ( portals[i].winding )
 			totalWindingPts += portals[i].winding->numpoints;
 	const int windingAlloc = totalWindingPts > 0 ? totalWindingPts : 1;
-	const int pointAlloc = windingAlloc + ( numPortals / 2 ) * RAY_MAX_GUIDES * 3;
+	const int pointAlloc = windingAlloc + ( numPortals / 2 ) * RAY_MAX_GUIDES * 4;
 
 	GPUPortal *hPortals = (GPUPortal *)calloc( numPortals > 0 ? numPortals : 1, sizeof( GPUPortal ) );
 	float *hWindingPts = (float *)calloc( (size_t)pointAlloc * 3, sizeof( float ) );
@@ -1633,7 +1639,8 @@ bool GPU_RunPortalFlowRaycast( int sorted_portal_count, const GPUPassConfig *pas
 			for ( int src = 0; src < numPortals; src++ )
 			{
 				const size_t row = (size_t)src * portalbytes;
-				const int guides = ( passFlags & RAY_FLAG_AIMED ) ? hPortals[src].aim_guide_count :
+				const int guides = ( passFlags & RAY_FLAG_CHAIN ) ? hPortals[src].chain_guide_count :
+					( passFlags & RAY_FLAG_AIMED ) ? hPortals[src].aim_guide_count :
 					( passFlags & RAY_FLAG_BRIDGED ) ? hPortals[src].bridge_guide_count : hPortals[src].guide_count;
 				if ( ( passFlags & RAY_FLAG_GUIDED ) && !guides )
 					memset( hFlood + row, 0, portalbytes );
@@ -1671,6 +1678,8 @@ bool GPU_RunPortalFlowRaycast( int sorted_portal_count, const GPUPassConfig *pas
 		{
 			if ( passFlags & RAY_FLAG_HALTON )
 				Msg( "[VVIS GPU] Pass %d/%d : dense sampling, %d points/portal, %llu candidate pairs%s...\n", pass + 1, numPasses, samples, (unsigned long long)candBits, ( passFlags & RAY_FLAG_EXHAUSTIVE ) ? ", all rays" : "" );
+			else if ( passFlags & RAY_FLAG_CHAIN )
+				Msg( "[VVIS GPU] Pass %d/%d : portal-chain opening sampling, %llu candidate pairs...\n", pass + 1, numPasses, (unsigned long long)candBits );
 			else if ( passFlags & RAY_FLAG_AIMED )
 				Msg( "[VVIS GPU] Pass %d/%d : opening-aimed sampling, %llu candidate pairs...\n", pass + 1, numPasses, (unsigned long long)candBits );
 			else if ( passFlags & RAY_FLAG_BRIDGED )

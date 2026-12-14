@@ -34,7 +34,7 @@ struct Fixture
 
 	explicit Fixture( int openingCount )
 		: portals( 2 + openingCount * 2 ), leafs( openingCount + 2 ),
-		  points( ( portals.size() * 4 + portals.size() / 2 * RAY_MAX_GUIDES * 3 ) * 3 + 1 ),
+		  points( ( portals.size() * 4 + portals.size() / 2 * RAY_MAX_GUIDES * 4 ) * 3 + 1 ),
 		  edges( portals.size() * 4 * 4 ), firstGuide( (int)portals.size() * 4 )
 	{
 		points.back() = 123456.0f;
@@ -91,6 +91,28 @@ struct Fixture
 			p.origin[1] = ( y0 + y1 ) * 0.5f;
 			p.origin[2] = z;
 			p.radius = std::sqrt( ( x1 - x0 ) * ( x1 - x0 ) + ( y1 - y0 ) * ( y1 - y0 ) ) * 0.5f;
+			p.winding_start = index * 4;
+			p.winding_count = 4;
+			for ( int vertex = 0; vertex < 4; vertex++ )
+				for ( int axis = 0; axis < 3; axis++ )
+					points[( p.winding_start + vertex ) * 3 + axis] = winding[side ? 3 - vertex : vertex][axis];
+		}
+	}
+
+	void SetSidePair( int pair, float y, float x0, float x1, float z0, float z1, int from, int to )
+	{
+		const float winding[4][3] = { { x0, y, z0 }, { x1, y, z0 }, { x1, y, z1 }, { x0, y, z1 } };
+		for ( int side = 0; side < 2; side++ )
+		{
+			const int index = pair * 2 + side;
+			GPUPortal &p = portals[index];
+			p.plane_normal[1] = side ? 1.0f : -1.0f;
+			p.plane_dist = side ? y : -y;
+			p.leaf = side ? from : to;
+			p.origin[0] = ( x0 + x1 ) * 0.5f;
+			p.origin[1] = y;
+			p.origin[2] = ( z0 + z1 ) * 0.5f;
+			p.radius = std::sqrt( ( x1 - x0 ) * ( x1 - x0 ) + ( z1 - z0 ) * ( z1 - z0 ) ) * 0.5f;
 			p.winding_start = index * 4;
 			p.winding_count = 4;
 			for ( int vertex = 0; vertex < 4; vertex++ )
@@ -322,6 +344,58 @@ static void TestNarrowObliqueSightline()
 	Require( ( visible[0] & ( 1u << 6 ) ) != 0, "opening-aimed rays should pass through the narrow oblique sightline" );
 }
 
+static void TestPerpendicularOpeningBehindSplits()
+{
+	Fixture f( 4 );
+	f.SetPair( 0, 0.0f, 0.0f, 416.0f, 0.0f, 184.0f, 0, 1 );
+	f.SetPair( 1, 43.0f, 0.0f, 344.0f, 0.0f, 184.0f, 1, 2 );
+	f.SetPair( 2, 51.0f, 0.0f, 344.0f, 0.0f, 184.0f, 2, 3 );
+	f.SetSidePair( 3, 0.0f, 200.0f, 248.0f, 20.0f, 164.0f, 3, 4 );
+	f.SetPair( 4, 500.0f, -400.0f, -100.0f, 0.0f, 184.0f, 4, 5 );
+	f.leafPortals = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+	for ( int leaf = 0; leaf < 6; leaf++ )
+	{
+		f.leafs[leaf].portals_start = leaf ? leaf * 2 - 1 : 0;
+		f.leafs[leaf].portals_count = ( leaf == 0 || leaf == 5 ) ? 1 : 2;
+	}
+	Require( f.Build() >= 0, "perpendicular opening topology should be accepted" );
+	Require( f.portals[0].chain_guide_count > 0, "a perpendicular opening behind two splits must have chain guides" );
+	Require( f.portals[0].chain_guide_start == f.portals[1].chain_guide_start &&
+		f.portals[0].chain_guide_count == f.portals[1].chain_guide_count, "both directions must share chain guides" );
+	bool foundOpeningCenter = false;
+	for ( int g = 0; g < f.portals[0].chain_guide_count; g++ )
+	{
+		const float *point = &f.points[( f.portals[0].chain_guide_start + g ) * 3];
+		if ( std::fabs( point[0] - 224.0f ) < 0.001f && std::fabs( point[1] ) < 0.001f &&
+			std::fabs( point[2] - 92.0f ) < 0.001f )
+			foundOpeningCenter = true;
+	}
+	Require( foundOpeningCenter, "the chain guides should contain the small opening's center" );
+
+	std::vector<unsigned char> flood( f.portals.size() * 8 );
+	std::vector<unsigned int> visible( f.portals.size() * 2 );
+	flood[1] = ( 1u << 0 ) | ( 1u << 1 );
+	flood[9 * 8] = 1u << 1;
+	RayKernelArgs args = {};
+	args.portals = f.portals.data(); args.numPortals = (int)f.portals.size();
+	args.leafs = f.leafs.data(); args.numLeafs = (int)f.leafs.size();
+	args.leafPortals = f.leafPortals.data(); args.windingPts = f.points.data();
+	args.windingEdges = f.edges.data(); args.portalflood = flood.data();
+	args.portalvisWords = visible.data(); args.portalbytes = 8;
+	args.samples = 4; args.maxSteps = (int)f.leafs.size() + 1; args.ringmask = 5;
+	_putenv_s( "VVIS_CPU_ISA", "sse2" );
+	FlowCPU_RaycastRangeFn raycast = FlowCPU_GetRaycastRange( NULL );
+	args.flags = RAY_FLAG_GUIDED | RAY_FLAG_AIMED;
+	raycast( args, 0, f.portals.size() * f.portals.size() );
+	Require( ( visible[0] & ( 1u << 8 ) ) == 0, "the original aimed pass should reproduce the missed opening" );
+	args.flags = RAY_FLAG_GUIDED | RAY_FLAG_AIMED | RAY_FLAG_CHAIN;
+	raycast( args, 0, f.portals.size() * f.portals.size() );
+	Require( ( visible[0] & ( 1u << 8 ) ) != 0, "chain-aimed rays should reach the portal beyond the opening" );
+	Require( ( visible[0] & ( 1u << 9 ) ) == 0, "chain-aimed rays must not reach a backward-facing portal" );
+	Require( ( visible[9 * 2] & ( 1u << 1 ) ) != 0, "chain-aimed rays should also work in reverse" );
+	Require( f.points.back() == 123456.0f, "chain guides must stay within the allocated point buffer" );
+}
+
 static void ConfigureMixedOpenings( Fixture &f, bool smallBridgedOpening )
 {
 	f.SetPair( 1, 20.0f, 200.0f, 240.0f, 25.0f, 75.0f, 1, 3 );
@@ -359,6 +433,7 @@ int main()
 	TestOpeningBehindIntermediatePortal();
 	TestOpeningAimedRays();
 	TestNarrowObliqueSightline();
+	TestPerpendicularOpeningBehindSplits();
 	TestDirectGuidesRemainUnchanged();
 	std::puts( "PASS: guided portal sample tests" );
 	return 0;

@@ -9,8 +9,8 @@ VVIS et VRAD pour Garry's Mod (64 bits), avec une partie du calcul envoyée sur 
 ## Où en est le projet
 
 Je l'avais dit dans l'ancienne version : je repartais de zéro sur une base **CUDA**, avec un plan
-stable. C'est fait. L'ancienne piste OpenCL est abandonnée côté architecture (OpenCL reste là
-uniquement comme repli pour VVIS sur les GPU AMD/Intel).
+stable. C'est fait. CUDA est le moteur GPU principal ; VVIS peut aussi utiliser des GPU OpenCL
+en repli ou en renfort.
 
 Ça reste **expérimental**. Je m'en sers sur mes propres cartes, mais garde une sauvegarde de
 tes `.bsp` et vérifie en jeu avant de publier quoi que ce soit.
@@ -30,9 +30,10 @@ Un seul `.exe` par outil : les DLL nécessaires sont embarquées dedans et extra
 lancement dans `%LOCALAPPDATA%`. Garry's Mod est trouvé tout seul via Steam, donc `-game` est
 optionnel.
 
-**Il faut :** Windows 64 bits, et pour le GPU une carte NVIDIA RTX 20xx ou plus récente
-(compute 7.5). Pas besoin d'installer CUDA, le pilote suffit. Sans GPU compatible, tout repasse
-sur le CPU.
+**Il faut :** Windows 64 bits. VVIS peut utiliser une NVIDIA RTX 20xx ou plus récente via CUDA,
+ou un GPU OpenCL compatible ; sans GPU utilisable, le raycast passe sur le CPU. Le mode CUDA de
+VRAD nécessite une capacité de calcul 7.5 ou supérieure. Le pilote GPU suffit : le toolkit CUDA
+n'est pas nécessaire pour utiliser les outils.
 
 ## VRAD
 
@@ -73,7 +74,7 @@ vvis_gpu.exe [options] ma_carte.bsp
 | Option | Effet |
 |---|---|
 | (défaut) | Raycast sur **tous les moteurs à la fois** : le GPU principal, les autres GPU (GPU intégré, via OpenCL) et les threads CPU (AVX2 si dispo) |
-| `-gpuonly` | GPU seulement (pas de threads CPU) |
+| `-gpuonly` | GPU principal uniquement ; repli sur le CPU si aucun GPU ne reste utilisable |
 | `-nogpu` | Threads CPU seulement (même PVS, plus lent) |
 | `-cuda` / `-opencl` | API du GPU principal (par défaut : CUDA sur NVIDIA, sinon OpenCL) |
 | `-cpu` | Le flow CPU récursif d'origine de Valve (pas de raycast) |
@@ -84,7 +85,7 @@ vvis_gpu.exe [options] ma_carte.bsp
 | `-noupdate` | Pas de vérification de mise à jour au démarrage (aussi `VVIS_GPU_NOUPDATE=1`) |
 
 Le principe : au lieu du `RecursiveLeafFlow` de Valve, on tire des rayons d'un portail à
-l'autre à travers les leafs. Si un rayon passe, la paire est visible. Par défaut il y a cinq
+l'autre à travers les leafs. Si un rayon passe, la paire est visible. Par défaut il y a six
 passes :
 
 1. **Anneaux** : le centre du portail plus des anneaux vers ses coins, on s'arrête au premier
@@ -103,6 +104,10 @@ passes :
 5. **Rayons dirigés vers l'ouverture** : une ligne passant par une petite ouverture est projetée
    sur le portail source. Cela aide à trouver les vues obliques très étroites à travers plusieurs
    ouvertures sans élargir systématiquement le PVS.
+6. **Recherche dans une chaîne de portails** : les paires non résolues sont aussi retestées à
+   travers de petites ouvertures situées derrière jusqu'à deux grandes séparations alignées,
+   y compris lorsque l'ouverture est perpendiculaire au portail source. Les résultats des passes
+   précédentes sont conservés.
 
 Les rayons ne peuvent pas frôler les bords des portails, les points restent légèrement à
 l'intérieur des coins et le résultat est limité au `portalflood`. Ces précautions réduisent
@@ -120,22 +125,23 @@ GPU répartit les rayons de chaque paire sur un warp entier (et sur plusieurs wa
 passe dense), et garde deux lots en vol pour réduire les temps d'attente. La charge peut
 néanmoins varier selon la carte et le matériel.
 
-Comparé au VVIS de Valve (`-cpu`), sur mes cartes de test le GPU ne rend jamais visible une
-paire que le CPU cache, et il n'en rate que quelques-unes derrière des ouvertures très étroites
-(paires de clusters manquantes par rapport au CPU) :
+Comparé au VVIS de Valve (`-cpu`), les cartes de test ci-dessous ne présentent pas de lien
+visible supplémentaire, mais gardent des liens manquants. Les valeurs comptent les liens
+orientés entre clusters dans toutes les lignes du PVS ; une paire à double sens compte deux fois :
 
-| Carte | v0.1 | v0.2 | Version actuelle |
-|---|---|---|---|
-| `campaign_1` | 92 | 8 | 8 |
-| `gm_teste_vvis` | 2968 | 806 | 720 |
+| Carte | Liens manquants, v0.1 | Liens manquants, v0.2 |
+|---|---|---|
+| `campaign_1` | 92 | 8 |
+| `map_test_vis` | 244 | 18 |
+| `gm_teste_vvis` | 2968 | 714 |
 
-Sur `gm_kindercity_night` (7 019 clusters, RTX 4090 + Ryzen 9 7900X), le raycast prend environ
-6 s et tout VVIS environ 10 s (environ 43 s pour la v0.1). Si tu vois un trou dans la carte,
+Sur un test de `gm_kindercity_night` (9 130 clusters, RTX 4090 + Ryzen 9 7900X), VVIS complet
+a pris environ 61 s en v0.1 et 28 s en v0.2. Ce sont des mesures locales individuelles : les
+temps varient selon la carte, le matériel et la charge du PC. Si tu vois un trou dans la carte,
 ouvre une issue avec la position (`getpos`).
 
-Sur la version ultérieure de Kindercity utilisée pour le test (9 130 clusters), les passes
-guidées retrouvent les lignes de vue contrôlées derrière les portes et la fenêtre. La compilation
-complète prend environ 23 s sur RTX 4090 ; le PVS final est de 20,17 %.
+Sur cette version de Kindercity, les passes guidées retrouvent les lignes de vue contrôlées
+derrière les ouvertures signalées. Le PVS de la v0.2 était de 20,18 %.
 
 À la fin, tous les modes (GPU, `-cpu`, `-fast`) affichent la même ligne `PVS final: x%.` : la
 part de la carte visible depuis un cluster moyen (plus c'est bas, plus on cache). Sur
@@ -144,11 +150,14 @@ part de la carte visible depuis un cluster moyen (plus c'est bas, plus on cache)
 vérification finale, pas la taille du PVS : le GPU ne l'affiche qu'avec `-debug`.
 
 La console est en couleurs, avec une bannière en ASCII art et une seule barre de progression
-`PortalFlow_RayGPU` (texte simple si la sortie est redirigée, et dans le `.log`).
+`PortalFlow_RayGPU` (texte simple si la sortie est redirigée, et dans le `.log`). La date de
+la bannière est la date de liaison PE de l'exécutable en UTC, également utilisée par l'updater :
+ce n'est ni la date d'un fichier source ni une garantie que la DLL a été réembarquée.
 
 **Tests de non-régression :** après compilation du lanceur, lance `python tests\vvis_visibility_test.py`.
-Le script compare les moteurs et le résultat CPU de Valve sur `map_test_vis` ; les tests aux
-coordonnées de Kindercity s'exécutent si son BSP et son PRT sont présents dans
+Le script compare les moteurs et le résultat CPU de Valve sur `map_test_vis` et `gm_teste_vvis`,
+ainsi que sur `campaign_1` si elle est disponible. Les tests aux coordonnées de Kindercity
+s'exécutent si son BSP et son PRT sont présents dans
 `map_test\Kindercity` (ou si `VVIS_KINDERCITY_BSP` désigne le BSP). `VVIS_TEST_EXE` permet de
 tester un autre exécutable.
 Les tests C++ des points guidés peuvent aussi être compilés depuis une invite développeur

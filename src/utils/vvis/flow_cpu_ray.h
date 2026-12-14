@@ -43,6 +43,6 @@ FlowCPU_RaycastRangeFn FlowCPU_GetRaycastRange( bool *pbAVX2 );
 void FlowCPU_BuildEdgeTable( const GPUPortal *portals, int numPortals, const float *windingPts,
 	float edgeEps, float *outEdges );
 
-// Append separate direct, intermediate and opening-aimed samples after the winding vertices.
+// Append separate direct, intermediate, opening-aimed and portal-chain samples after the winding vertices.
 int FlowCPU_BuildPortalGuides( GPUPortal *portals, int numPortals, const GPULeaf *leafs,
 	int numLeafs, const int *leafPortals, float *windingPts, const float *windingEdges, int firstPoint );

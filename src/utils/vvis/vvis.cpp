@@ -67,14 +67,16 @@ bool		g_bLowPriority = false;
 //           (EXHAUSTIVE): the GPU can then spread the rays of a pair over many warps.
 //   Pass 4: retry openings behind an aligned intermediate portal, preserving earlier results.
 //   Pass 5: aim oblique sightlines through nearby openings toward unresolved portals.
-static const GPUPassConfig	g_Passes[5] = {
+//   Pass 6: aim through openings behind a short chain of wide, aligned portals.
+static const GPUPassConfig	g_Passes[6] = {
 	{ 4, RAY_FLAG_EXTEND | RAY_FLAG_MIRROR, 5, 0.0f, 0.0f },
 	{ 4, RAY_FLAG_EXTEND | RAY_FLAG_MIRROR | RAY_FLAG_GUIDED, 5, 0.0f, 0.0f },
 	{ 128, RAY_FLAG_EXTEND | RAY_FLAG_HALTON | RAY_FLAG_MIRROR | RAY_FLAG_EXHAUSTIVE | RAY_FLAG_AUTO, 0, 0.125f, 600.0f },
 	{ 4, RAY_FLAG_EXTEND | RAY_FLAG_MIRROR | RAY_FLAG_GUIDED | RAY_FLAG_BRIDGED, 5, 0.0f, 0.0f },
 	{ 4, RAY_FLAG_EXTEND | RAY_FLAG_MIRROR | RAY_FLAG_GUIDED | RAY_FLAG_AIMED, 5, 0.0f, 0.0f },
+	{ 4, RAY_FLAG_EXTEND | RAY_FLAG_MIRROR | RAY_FLAG_GUIDED | RAY_FLAG_AIMED | RAY_FLAG_CHAIN, 5, 0.0f, 0.0f },
 };
-static const int	g_NumPasses = 5;
+static const int	g_NumPasses = 6;
 
 bool		g_bRayGpuOnly = false;
 bool		g_bRayNoGpu = false;
@@ -1106,8 +1108,8 @@ void PrintUsage( int argc, char **argv )
 		"                    shared dynamically; every engine uses the same sampling\n"
 		"                    and computes the same rays regardless of work allocation.\n"
 		"                    Ring and opening-guided rays, a map-budgeted dense pass,\n"
-		"                    then intermediate and opening-aimed retries.\n"
-		"  -gpuonly        : GPUs only (no CPU ray threads).\n"
+		"                    then targeted retries through portal chains.\n"
+		"  -gpuonly        : Main GPU only (CPU fallback if unavailable).\n"
 		"  -nogpu          : CPU ray threads only (same PVS, slower).\n"
 		"  -opencl         : Main GPU through OpenCL (NVIDIA, AMD, Intel)\n"
 		"  -cuda           : Main GPU through CUDA (NVIDIA)\n"
@@ -1120,7 +1122,7 @@ void PrintUsage( int argc, char **argv )
 		"Output and updates:\n"
 		"\n"
 		"  -debug          : GPU details: device, each pass (points, candidate pairs,\n"
-		"                    progress bar, % and time), PVS links vs -fast.\n"
+		"                    progress bar, %% and time), PVS links vs -fast.\n"
 		"  -nocolor        : No colors / banner (also NO_COLOR=1). Colors are only used\n"
 		"                    in a real console, never in the .log or in Hammer.\n"
 		"  -noupdate       : Skip the startup update check (also VVIS_GPU_NOUPDATE=1).\n"

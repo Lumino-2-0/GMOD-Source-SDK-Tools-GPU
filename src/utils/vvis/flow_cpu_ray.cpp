@@ -99,6 +99,8 @@ struct GuideCandidates
 	int count;
 };
 
+static const int MAX_CHAIN_SPLITS = 2;
+
 static bool ProjectInsidePortal( const GPUPortal &portal, const float position[3],
 	const float *points, const float *edges, float projected[3] )
 {
@@ -141,6 +143,83 @@ static void AddGuideCandidate( const GPUPortal &source, const GPUPortal &opening
 	candidates.areas[pos] = area;
 	candidates.openings[pos] = index;
 	memcpy( candidates.centers[pos], point, sizeof( point ) );
+}
+
+static void AddChainCandidate( const GPUPortal &source, const GPUPortal &opening, int index,
+	float area, const GuideCandidates &direct, GuideCandidates &candidates )
+{
+	for ( int g = 0; g < direct.count; g++ )
+		if ( ( direct.openings[g] >> 1 ) == ( index >> 1 ) )
+			return;
+	for ( int g = 0; g < candidates.count; g++ )
+		if ( ( candidates.openings[g] >> 1 ) == ( index >> 1 ) )
+			return;
+
+	const float x = opening.origin[0] - source.origin[0];
+	const float y = opening.origin[1] - source.origin[1];
+	const float z = opening.origin[2] - source.origin[2];
+	// Prioritize openings by apparent area rather than tiny nearby slivers.
+	const float score = area / ( 1.0f + x*x + y*y + z*z );
+	int pos = 0;
+	while ( pos < candidates.count && candidates.areas[pos] >= score )
+		pos++;
+	if ( pos == RAY_MAX_GUIDE_OPENINGS )
+		return;
+	if ( candidates.count < RAY_MAX_GUIDE_OPENINGS )
+		candidates.count++;
+	for ( int g = candidates.count - 1; g > pos; g-- )
+	{
+		candidates.areas[g] = candidates.areas[g-1];
+		candidates.openings[g] = candidates.openings[g-1];
+		memcpy( candidates.centers[g], candidates.centers[g-1], sizeof( candidates.centers[g] ) );
+	}
+	candidates.areas[pos] = score;
+	candidates.openings[pos] = index;
+	memcpy( candidates.centers[pos], opening.origin, sizeof( opening.origin ) );
+}
+
+static bool CollectChainCandidates( const GPUPortal *portals, int numPortals, const GPULeaf *leafs,
+	int numLeafs, const int *leafPortals, const float *points, const float *edges,
+	int sourceIndex, int leafIndex, int previousPortal, const float forward[3], float sourceArea,
+	float previousDistance, int depth, const GuideCandidates &direct, GuideCandidates &candidates )
+{
+	if ( leafIndex < 0 || leafIndex >= numLeafs )
+		return false;
+	const GPUPortal &source = portals[sourceIndex];
+	const GPULeaf &leaf = leafs[leafIndex];
+	for ( int k = 0; k < leaf.portals_count; k++ )
+	{
+		const int index = leafPortals[leaf.portals_start + k];
+		if ( index < 0 || index >= numPortals )
+			return false;
+		if ( ( index >> 1 ) == ( sourceIndex >> 1 ) || ( index >> 1 ) == ( previousPortal >> 1 ) )
+			continue;
+		const GPUPortal &portal = portals[index];
+		const float area = PortalArea( portal, points );
+		if ( area <= 0.0f )
+			continue;
+		const float x = portal.origin[0] - source.origin[0];
+		const float y = portal.origin[1] - source.origin[1];
+		const float z = portal.origin[2] - source.origin[2];
+		const float distance = x*forward[0] + y*forward[1] + z*forward[2];
+		if ( distance <= previousDistance + 0.01f )
+			continue;
+		if ( area < sourceArea * 0.25f )
+		{
+			AddChainCandidate( source, portal, index, area, direct, candidates );
+			continue;
+		}
+		if ( depth >= MAX_CHAIN_SPLITS )
+			continue;
+		const float alignment = portal.plane_normal[0]*forward[0] + portal.plane_normal[1]*forward[1] +
+			portal.plane_normal[2]*forward[2];
+		float projected[3];
+		if ( alignment >= 0.75f && ProjectInsidePortal( source, portal.origin, points, edges, projected ) &&
+			!CollectChainCandidates( portals, numPortals, leafs, numLeafs, leafPortals, points, edges,
+				sourceIndex, portal.leaf, index, forward, sourceArea, distance, depth + 1, direct, candidates ) )
+			return false;
+	}
+	return true;
 }
 
 static int AppendGuideSamples( const GPUPortal &source, const GPUPortal *portals,
@@ -268,6 +347,19 @@ int FlowCPU_BuildPortalGuides( GPUPortal *portals, int numPortals, const GPULeaf
 		const int aimCount = AppendGuideSamples( source, portals, direct, points, edges, next, true );
 		portals[i].aim_guide_count = portals[i+1].aim_guide_count = aimCount;
 		next += aimCount;
+
+		GuideCandidates chained = {};
+		for ( int side = 0; side < 2 && sourceArea > 0.0f; side++ )
+		{
+			const GPUPortal &forward = portals[i + side];
+			if ( !CollectChainCandidates( portals, numPortals, leafs, numLeafs, leafPortals, points, edges,
+				i, forward.leaf, i, forward.plane_normal, sourceArea, 0.0f, 0, direct, chained ) )
+				return -1;
+		}
+		portals[i].chain_guide_start = portals[i+1].chain_guide_start = next;
+		const int chainCount = AppendGuideSamples( source, portals, chained, points, edges, next, true );
+		portals[i].chain_guide_count = portals[i+1].chain_guide_count = chainCount;
+		next += chainCount;
 	}
 	return next - firstPoint;
 }

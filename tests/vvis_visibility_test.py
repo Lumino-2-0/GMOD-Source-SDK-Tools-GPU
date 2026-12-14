@@ -9,11 +9,13 @@ import math
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 from collections import defaultdict
+from datetime import datetime, timezone
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -45,7 +47,8 @@ def compile_copy(source, directory, options, isa=None):
     if result.returncode or "PVS final:" not in result.stdout:
         raise AssertionError(f"VVIS failed ({result.returncode}):\n{result.stdout}")
     if "-cpu" not in options and "-fast" not in options:
-        if "opening-guided sampling" not in result.stdout or "opening-aimed sampling" not in result.stdout:
+        if ("opening-guided sampling" not in result.stdout or "opening-aimed sampling" not in result.stdout
+                or "portal-chain opening sampling" not in result.stdout):
             raise AssertionError(f"The required raycast passes did not run:\n{result.stdout}")
     return target, result.stdout
 
@@ -116,6 +119,75 @@ def trace_portal_ray(adjacency, origin, direction, start):
     raise AssertionError("Portal ray exceeded the step limit")
 
 
+class BuildDateTests(unittest.TestCase):
+    def test_banner_uses_executable_link_date(self):
+        if not EXE.is_file():
+            self.fail(f"Build VVIS first or set VVIS_TEST_EXE: {EXE}")
+        with tempfile.TemporaryDirectory(prefix="vvis-build-date-") as temp:
+            directory = Path(temp)
+            executable = directory / "vvis_gpu.exe"
+            image = bytearray(EXE.read_bytes())
+            self.assertEqual(b"MZ", image[:2])
+            pe_offset = struct.unpack_from("<I", image, 0x3c)[0]
+            self.assertEqual(b"PE\0\0", image[pe_offset:pe_offset + 4])
+            actual_timestamp = struct.unpack_from("<I", image, pe_offset + 8)[0]
+            actual_date = datetime.fromtimestamp(actual_timestamp, timezone.utc)
+            months = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+            actual_label = f"{months[actual_date.month - 1]} {actual_date.day:02} {actual_date.year:04} UTC"
+            fixed_timestamp = int(datetime(2020, 1, 2, 12, 0, tzinfo=timezone.utc).timestamp())
+            bsp = directory / "map_test_vis.bsp"
+            shutil.copy2(ROOT / "map_test" / "map_test_vis.bsp", bsp)
+            shutil.copy2(ROOT / "map_test" / "map_test_vis.prt", bsp.with_suffix(".prt"))
+            for timestamp, label in ((actual_timestamp, actual_label), (fixed_timestamp, "Jan 02 2020 UTC"), (0, "unknown")):
+                struct.pack_into("<I", image, pe_offset + 8, timestamp)
+                executable.write_bytes(image)
+                for colored in (False, True):
+                    with self.subTest(timestamp=timestamp, colored=colored):
+                        env = os.environ.copy()
+                        env["VVIS_GPU_NOUPDATE"] = "1"
+                        env.pop("NO_COLOR", None)
+                        env.pop("FORCE_COLOR", None)
+                        options = ["-noupdate", "-fast"]
+                        if colored:
+                            env["FORCE_COLOR"] = "1"
+                        else:
+                            options.append("-nocolor")
+                        result = subprocess.run(
+                            [str(executable), *options, str(bsp)], env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, errors="replace", timeout=60, check=False,
+                        )
+                        self.assertEqual(0, result.returncode, result.stdout)
+                        self.assertIn("PVS final:", result.stdout)
+                        self.assertIn(label, result.stdout)
+                        if timestamp == 0:
+                            self.assertIn("Could not read the executable build date", result.stdout)
+                        else:
+                            self.assertNotIn("Could not read the executable build date", result.stdout)
+                        if colored:
+                            self.assertIn("\x1b[", result.stdout)
+
+    def test_usage_formats_debug_percentage(self):
+        if not EXE.is_file():
+            self.fail(f"Build VVIS first or set VVIS_TEST_EXE: {EXE}")
+        with tempfile.TemporaryDirectory(prefix="vvis-usage-") as temp:
+            bsp = Path(temp) / "map_test_vis.bsp"
+            shutil.copy2(ROOT / "map_test" / "map_test_vis.bsp", bsp)
+            env = os.environ.copy()
+            env["VVIS_GPU_NOUPDATE"] = "1"
+            env["NO_COLOR"] = "1"
+            env.pop("FORCE_COLOR", None)
+            result = subprocess.run(
+                [str(EXE), "-noupdate", "-nocolor", "-unknown-option", str(bsp)],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, errors="replace", timeout=60, check=False,
+            )
+            self.assertNotEqual(0, result.returncode)
+            self.assertIn('Unknown option "-unknown-option"', result.stdout)
+            self.assertIn("progress bar, % and time", result.stdout)
+            self.assertIn("Main GPU only (CPU fallback if unavailable)", result.stdout)
+
+
 class BackendVisibilityTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -150,10 +222,9 @@ class BackendVisibilityTests(unittest.TestCase):
                     self.skipTest("No usable GPU was detected")
                 self.assertEqual(reference, self.results[name][0])
 
-    def test_reference_and_fast_bound_on_small_map(self):
-        gpu, valve, fast = (self.results[name][0] for name in ("mixed", "valve", "fast"))
+    def assert_reference_and_fast_bound(self, gpu, valve, fast, expected_clusters, max_missing):
         n = pvs(gpu, 0)[0]
-        self.assertEqual(197, n)
+        self.assertEqual(expected_clusters, n)
         missing = extra = outside_fast = 0
         for cluster in range(n):
             gpu_set = pvs(gpu, cluster)[1]
@@ -162,9 +233,26 @@ class BackendVisibilityTests(unittest.TestCase):
             missing += len(valve_set - gpu_set)
             extra += len(gpu_set - valve_set)
             outside_fast += len(gpu_set - fast_set)
-        self.assertLessEqual(missing, 18)
+        self.assertLessEqual(missing, max_missing)
         self.assertEqual(0, extra)
         self.assertEqual(0, outside_fast)
+
+    def test_reference_and_fast_bound_on_small_map(self):
+        gpu, valve, fast = (self.results[name][0] for name in ("mixed", "valve", "fast"))
+        self.assert_reference_and_fast_bound(gpu, valve, fast, 197, 18)
+
+    def test_other_maps_against_valve(self):
+        cases = [("gm_teste_vvis", 449, 714)]
+        if (ROOT / "map_test" / "campaign_1.bsp").is_file() and (ROOT / "map_test" / "campaign_1.prt").is_file():
+            cases.append(("campaign_1", 74, 8))
+        for name, clusters, max_missing in cases:
+            with self.subTest(map=name):
+                source = ROOT / "map_test" / f"{name}.bsp"
+                rows = []
+                for mode, options in (("raycast", []), ("valve", ["-cpu"]), ("fast", ["-fast"])):
+                    path, _ = compile_copy(source, Path(self.temp.name) / name / mode, options)
+                    rows.append(load(path)[3])
+                self.assert_reference_and_fast_bound(*rows, clusters, max_missing)
 
 
 class KindercityVisibilityTests(unittest.TestCase):
@@ -249,6 +337,59 @@ class KindercityVisibilityTests(unittest.TestCase):
                 self.assertGreater(len(reached), 20, "The sampled rays did not reach enough clusters")
                 self.assertFalse(missing, f"Clusters missing from the PVS: {sorted(missing)}")
 
+    def test_broken_wall_sightlines(self):
+        # Angles are offsets from the reported view direction, in degrees.
+        sites = [
+            ((10387.508789, 9280.331055, -8000.968750), 9.753431, -141.332748, 805),
+            ((10213.574219, 9068.016602, -8000.971680), 4.382175, -145.275208, 1453),
+            ((10288.278320, 9137.004883, -8000.971680), 4.514175, -145.275208, 807),
+            ((10305.976562, 9239.968750, -8000.971680), 3.895327, -142.616455, 807),
+        ]
+        for position, pitch, yaw, expected_source in sites:
+            for height in (0, 28, 64):
+                with self.subTest(position=position, height=height):
+                    origin = (position[0], position[1], position[2] + height)
+                    source = self.point_cluster(origin)
+                    self.assertEqual(expected_source, source, "This test requires the supplied Kindercity build")
+                    visible = pvs(self.vis, source)[1]
+                    fast = pvs(self.fast, source)[1]
+                    reached = set()
+                    missing = set()
+                    for dy in range(-38, 39, 2):
+                        for dp in range(-26, 27, 2):
+                            y, p = math.radians(yaw + dy), math.radians(pitch + dp)
+                            direction = (math.cos(p) * math.cos(y), math.cos(p) * math.sin(y), -math.sin(p))
+                            path = trace_portal_ray(self.adjacency, origin, direction, source)
+                            for cluster, _ in path:
+                                if cluster in fast:
+                                    reached.add(cluster)
+                                    if cluster not in visible:
+                                        missing.add(cluster)
+                    self.assertTrue(reached, "The sampled rays did not reach any clusters")
+                    self.assertFalse(missing, f"Visible clusters missing from {source}: {sorted(missing)}")
+
+    def test_broken_wall_building_witnesses(self):
+        cases = [
+            ((10288.278320, 9137.004883, -8000.971680), 4.514175, -145.275208, 8, -6,
+             (3096.266840, 2494.643501, -7747.032694), 807, 2773, {2707, 4835, 4837, 4924}),
+            ((10305.976562, 9239.968750, -8000.971680), 3.895327, -142.616455, -4, -6,
+             (1138.487419, 3198.900260, -7597.495180), 807, 2818, {2707, 4835, 4837, 4922}),
+            ((10305.976562, 9239.968750, -8000.971680), 3.895327, -142.616455, 12, -4,
+             (4081.941572, 1982.481834, -7983.505066), 807, 2881, {2707, 4835, 4837, 4924}),
+        ]
+        for origin, pitch, yaw, dy, dp, witness, expected_source, expected_target, required_portals in cases:
+            with self.subTest(origin=origin, target=expected_target):
+                source, target = self.point_cluster(origin), self.point_cluster(witness)
+                self.assertEqual((expected_source, expected_target), (source, target))
+                y, p = math.radians(yaw + dy), math.radians(pitch + dp)
+                direction = (math.cos(p) * math.cos(y), math.cos(p) * math.sin(y), -math.sin(p))
+                path = trace_portal_ray(self.adjacency, origin, direction, source)
+                self.assertTrue(required_portals.issubset({portal_id for _, portal_id in path}))
+                self.assertIn(target, {cluster for cluster, _ in path}, "The witness is not on the portal ray")
+                self.assertTrue(target in pvs(self.fast, source)[1], f"{source} -> {target} is outside -fast")
+                self.assertTrue(target in pvs(self.vis, source)[1], f"Visible cluster {source} -> {target} was culled")
+                self.assertTrue(source in pvs(self.vis, target)[1], f"The PVS is asymmetric for {source} <-> {target}")
+
     def test_valve_confirmed_visibility_behind_first_window(self):
         source = self.point_cluster((10224.857422, 9093.758789, -7808.968750))
         target = self.point_cluster((6684.0, 9269.0, -8547.0))
@@ -274,7 +415,7 @@ class KindercityVisibilityTests(unittest.TestCase):
         self.assertTrue(target in pvs(self.vis, source)[1], f"GPU PVS omitted {source} -> {target}, confirmed by Valve")
 
     def test_affected_clusters_are_not_replaced_by_fast_visibility(self):
-        for cluster in (1417, 760, 758):
+        for cluster in (1417, 760, 758, 805, 807, 1453):
             with self.subTest(cluster=cluster):
                 refined = pvs(self.vis, cluster)[1]
                 fast = pvs(self.fast, cluster)[1]

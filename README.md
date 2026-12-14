@@ -9,8 +9,7 @@ VVIS and VRAD for Garry's Mod (64-bit), with part of the work moved to the GPU.
 ## Project status
 
 I said it in the old version: I was starting over on a **CUDA** base with a stable plan. Done.
-The old OpenCL direction is dropped as an architecture (OpenCL is only kept as a fallback for
-VVIS on AMD/Intel GPU).
+CUDA is the primary GPU backend; VVIS also supports OpenCL GPUs as a fallback or helpers.
 
 It's still **experimental**. I use it on my own maps, but keep a backup of your `.bsp` files
 and check in game before publishing anything.
@@ -29,9 +28,10 @@ straight from [`bin/`](bin).
 One `.exe` per tool: the required DLLs are embedded and extracted on first launch into
 `%LOCALAPPDATA%`. Garry's Mod is found automatically through Steam, so `-game` is optional.
 
-**You need:** 64-bit Windows, and for the GPU path an NVIDIA RTX 20xx or newer (compute 7.5).
-No CUDA install needed, the driver is enough. Without a compatible GPU, everything falls back
-to the CPU.
+**You need:** 64-bit Windows. VVIS can use an NVIDIA RTX 20xx or newer through CUDA, or a
+compatible OpenCL GPU; without a usable GPU it falls back to CPU raycasting. VRAD's CUDA path
+requires compute capability 7.5 or newer. The GPU driver is sufficient; the CUDA toolkit is
+not needed to run the tools.
 
 ## VRAD
 
@@ -71,7 +71,7 @@ vvis_gpu.exe [options] my_map.bsp
 | Option | Effect |
 |---|---|
 | (default) | Raycast on **every engine at once**: the main GPU, other GPUs (integrated GPU, through OpenCL) and the CPU threads (AVX2 when available) |
-| `-gpuonly` | GPUs only (no CPU ray threads) |
+| `-gpuonly` | Main GPU only; CPU raycasting takes over if no usable GPU remains |
 | `-nogpu` | CPU ray threads only (same PVS, slower) |
 | `-cuda` / `-opencl` | API for the main GPU (default: CUDA on NVIDIA, otherwise OpenCL) |
 | `-cpu` | Valve's original recursive CPU flow (no raycast) |
@@ -82,7 +82,7 @@ vvis_gpu.exe [options] my_map.bsp
 | `-noupdate` | Skip the update check at startup (also `VVIS_GPU_NOUPDATE=1`) |
 
 The idea: instead of Valve's `RecursiveLeafFlow`, rays are shot from one portal to another
-through the leafs. If one ray gets through, the pair is visible. By default there are five
+through the leafs. If one ray gets through, the pair is visible. By default there are six
 passes:
 
 1. **Rings**: the centre of the portal plus rings towards its corners, stopping at the first
@@ -99,6 +99,9 @@ passes:
    visibility results are preserved.
 5. **Opening-aimed rays** project a line through a small opening onto the source portal. This
    helps find narrow, oblique sightlines through multiple openings without enlarging every PVS.
+6. **Portal-chain sampling** also aims through small openings reached after up to two wide,
+   aligned portal splits, including openings perpendicular to the source portal. It only
+   retries unresolved pairs and preserves the earlier passes.
 
 Rays may not graze portal edges, samples stay slightly inside the portal corners, and the
 result is clamped to `portalflood`. These precautions reduce false visibility, but sampling
@@ -114,22 +117,23 @@ threads pick up as they finish, so a fast GPU does most of the work and nothing 
 spreads the rays of each pair over a whole warp (and over many warps in the dense pass), and
 keeps two batches in flight to reduce idle time. GPU load can still vary by map and hardware.
 
-Compared with Valve's VVIS (`-cpu`), on my test maps the GPU never marks as visible a pair that
-the CPU hides, and it misses only a few pairs behind very narrow openings (cluster pairs
-missing compared with the CPU):
+Compared with Valve's VVIS (`-cpu`), the test maps below have no extra visible links and still
+have some missing links. Counts are directed cluster links, summed across all PVS rows; a
+two-way pair counts twice:
 
-| Map | v0.1 | v0.2 | Current build |
-|---|---|---|---|
-| `campaign_1` | 92 | 8 | 8 |
-| `gm_teste_vvis` | 2968 | 806 | 720 |
+| Map | Missing links, v0.1 | Missing links, v0.2 |
+|---|---|---|
+| `campaign_1` | 92 | 8 |
+| `map_test_vis` | 244 | 18 |
+| `gm_teste_vvis` | 2968 | 714 |
 
-On `gm_kindercity_night` (7,019 clusters, RTX 4090 + Ryzen 9 7900X) the raycast takes about
-6 s and the whole VVIS about 10 s (about 43 s for v0.1). If you ever see a hole in the world,
-please open an issue with the position (`getpos`).
+On one `gm_kindercity_night` test (9,130 clusters, RTX 4090 + Ryzen 9 7900X), the complete
+VVIS took about 61 s with v0.1 and 28 s with v0.2. These are individual local runs; times vary
+with the map, hardware and system load. If you see a visibility hole, please open an issue with
+the position (`getpos`).
 
-On the later 9,130-cluster Kindercity test map, the guided passes restored sampled sightlines
-through the reported doors and window. The full VVIS took about 23 s on the RTX 4090; the final
-PVS was 20.17%.
+On that Kindercity test map, the guided passes restored sampled sightlines through the reported
+openings. The v0.2 PVS was 20.18%.
 
 At the end, every mode (GPU, `-cpu`, `-fast`) prints the same `PVS final: x%.` line: the share
 of the map visible from an average cluster (lower means more culling). On `campaign_1`: GPU
@@ -138,11 +142,14 @@ counts one-way links removed by the final crosscheck, not the size of the PVS, s
 prints it with `-debug`.
 
 The console output is in color with an ASCII-art banner and a single `PortalFlow_RayGPU`
-progress bar (plain text when redirected, and in the `.log`).
+progress bar (plain text when redirected, and in the `.log`). The banner's build date is the
+executable's PE link date in UTC, also used by the updater; it is not the date of an individual
+source file or a guarantee that the launcher was rebuilt after its DLL.
 
 **Regression tests:** after building the launcher, run `python tests\vvis_visibility_test.py`.
-It compares ray engines and Valve's CPU result on `map_test_vis`; the Kindercity coordinate
-tests run when its BSP and PRT are present in `map_test\Kindercity` (or when
+It compares ray engines and Valve's CPU result on `map_test_vis` and `gm_teste_vvis`, and on
+`campaign_1` when available. The Kindercity coordinate tests run when its BSP and PRT are present
+in `map_test\Kindercity` (or when
 `VVIS_KINDERCITY_BSP` points to the BSP). Set `VVIS_TEST_EXE` to test another executable.
 The standalone guide-geometry checks can also be run from an x64 Visual Studio developer prompt:
 

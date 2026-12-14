@@ -82,6 +82,7 @@ static __forceinline int RayPopc32( unsigned int v )
 //                         opening adjacent to a large portal.
 //   RAY_FLAG_BRIDGED    : use points projected from beyond an intermediate portal.
 //   RAY_FLAG_AIMED      : aim through a nearby opening toward the other portal.
+//   RAY_FLAG_CHAIN      : use openings behind a short chain of wide portals.
 #ifndef RAY_FLAG_EXTEND
 #define RAY_FLAG_EXTEND     1
 #define RAY_FLAG_EXHAUSTIVE 2
@@ -90,6 +91,7 @@ static __forceinline int RayPopc32( unsigned int v )
 #define RAY_FLAG_GUIDED     32
 #define RAY_FLAG_BRIDGED    64
 #define RAY_FLAG_AIMED      128
+#define RAY_FLAG_CHAIN      256
 #endif
 
 #ifdef __CUDACC__
@@ -108,6 +110,8 @@ typedef struct
 	int    bridge_guide_count;
 	int    aim_guide_start;
 	int    aim_guide_count;
+	int    chain_guide_start;
+	int    chain_guide_count;
 	int    nummightsee;
 } GPUPortal;
 
@@ -355,9 +359,11 @@ RAY_FN void RayPairInit( const float *winding_pts, const GPUPortal *sp, const GP
 	const int nrings = RAY_POPC( (unsigned int)ringmask );
 	ps->ss = ps->halton ? samples_per_portal : 1 + nrings * ps->nvs;
 	ps->sd = ps->halton ? samples_per_portal : 1 + nrings * ps->nvd;
-	ps->gs = ( flags & RAY_FLAG_AIMED ) ? sp->aim_guide_count :
+	ps->gs = ( flags & RAY_FLAG_CHAIN ) ? sp->chain_guide_count :
+		( flags & RAY_FLAG_AIMED ) ? sp->aim_guide_count :
 		( flags & RAY_FLAG_BRIDGED ) ? sp->bridge_guide_count : sp->guide_count;
-	ps->gd = ( flags & RAY_FLAG_AIMED ) ? dp->aim_guide_count :
+	ps->gd = ( flags & RAY_FLAG_CHAIN ) ? dp->chain_guide_count :
+		( flags & RAY_FLAG_AIMED ) ? dp->aim_guide_count :
 		( flags & RAY_FLAG_BRIDGED ) ? dp->bridge_guide_count : dp->guide_count;
 }
 
@@ -382,7 +388,8 @@ RAY_FN int RayPairCount( const RayPairSetup *ps, int flags )
 
 RAY_FN void RayGuidePoint( const float *points, const GPUPortal *portal, int flags, int index, float out[3] )
 {
-	const int start = ( flags & RAY_FLAG_AIMED ) ? portal->aim_guide_start :
+	const int start = ( flags & RAY_FLAG_CHAIN ) ? portal->chain_guide_start :
+		( flags & RAY_FLAG_AIMED ) ? portal->aim_guide_start :
 		( flags & RAY_FLAG_BRIDGED ) ? portal->bridge_guide_start : portal->guide_start;
 	const float *point = points + (size_t)( start + index ) * 3;
 	out[0] = point[0]; out[1] = point[1]; out[2] = point[2];

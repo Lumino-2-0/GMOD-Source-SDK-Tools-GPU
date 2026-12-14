@@ -7,6 +7,7 @@
 #include <stdarg.h>
 #include <string.h>
 #include <stdlib.h>
+#include <time.h>
 
 #include "cmdlib.h"
 #include "tier0/dbg.h"
@@ -151,6 +152,25 @@ static const Glyph s_GlyphG = { { "  ____ ", " / ___|", "| |  _ ", "| |_| |", " 
 static const Glyph s_GlyphP = { { " ____  ", "|  _ \\ ", "| |_) |", "|  __/ ", "|_|    " } };
 static const Glyph s_GlyphU = { { " _   _ ", "| | | |", "| | | |", "| |_| |", " \\___/ " } };
 
+static bool GetExecutableBuildDate( char *pOut, size_t size )
+{
+	const unsigned char *pBase = (const unsigned char *)GetModuleHandleA( NULL );
+	if ( !pBase )
+		return false;
+	const IMAGE_DOS_HEADER *pDos = (const IMAGE_DOS_HEADER *)pBase;
+	if ( pDos->e_magic != IMAGE_DOS_SIGNATURE || pDos->e_lfanew < (LONG)sizeof( IMAGE_DOS_HEADER ) || pDos->e_lfanew > 0x100000 )
+		return false;
+	const IMAGE_NT_HEADERS *pNt = (const IMAGE_NT_HEADERS *)( pBase + pDos->e_lfanew );
+	if ( pNt->Signature != IMAGE_NT_SIGNATURE || pNt->FileHeader.TimeDateStamp == 0 )
+		return false;
+	const __time64_t timestamp = (__time64_t)pNt->FileHeader.TimeDateStamp;
+	struct tm date;
+	if ( _gmtime64_s( &date, &timestamp ) != 0 || date.tm_mon < 0 || date.tm_mon >= 12 )
+		return false;
+	static const char *months[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+	return _snprintf_s( pOut, size, _TRUNCATE, "%s %02d %04d UTC", months[date.tm_mon], date.tm_mday, date.tm_year + 1900 ) >= 0;
+}
+
 static void GetUpdateStatus( char *pOut, int size, bool *pbWarn )
 {
 	pOut[0] = 0;
@@ -171,18 +191,24 @@ static void GetUpdateStatus( char *pOut, int size, bool *pbWarn )
 void VisUI_Banner( void )
 {
 	char szUpdate[512];
+	char szBuildDate[64];
 	bool bUpdateWarn = false;
 	GetUpdateStatus( szUpdate, sizeof( szUpdate ), &bUpdateWarn );
+	if ( !GetExecutableBuildDate( szBuildDate, sizeof( szBuildDate ) ) )
+	{
+		strcpy_s( szBuildDate, "unknown" );
+		Warning( "[VVIS GPU] Could not read the executable build date from its PE header.\n" );
+	}
 
 	if ( !s_bVT )
 	{
-		VisUI_Msg( UI_CYAN, "Valve + Lumastor & IRON-KNIGHT Software - vvis_gpu.exe (%s)\n", __DATE__ );
+		VisUI_Msg( UI_CYAN, "Valve + Lumastor & IRON-KNIGHT Software - vvis_gpu.exe (%s)\n", szBuildDate );
 		if ( szUpdate[0] )
 			VisUI_Msg( bUpdateWarn ? UI_YELLOW : UI_GREY, "update: %s\n", szUpdate );
 		return;
 	}
 
-	VisUI_LogOnly( "Valve + Lumastor & IRON-KNIGHT Software - vvis_gpu.exe (%s)\n", __DATE__ );
+	VisUI_LogOnly( "Valve + Lumastor & IRON-KNIGHT Software - vvis_gpu.exe (%s)\n", szBuildDate );
 	if ( szUpdate[0] )
 		VisUI_LogOnly( "update: %s\n", szUpdate );
 
@@ -232,7 +258,7 @@ void VisUI_Banner( void )
 	char line[512];
 	_snprintf_s( line, sizeof( line ), _TRUNCATE,
 		"   " VT_CYAN ">>" VT_TEXT " GPU raycast PVS compiler " VT_DIM "::" VT_TEXT " CUDA / OpenCL " VT_DIM "::" VT_TEXT " build %s" VT_RESET "\n"
-		"   " VT_CYAN ">>" VT_DIM " Valve + Lumastor-IronKnight Software" VT_RESET "\n", __DATE__ );
+		"   " VT_CYAN ">>" VT_DIM " Valve + Lumastor-IronKnight Software" VT_RESET "\n", szBuildDate );
 	strcat_s( out, line );
 	if ( szUpdate[0] )
 	{

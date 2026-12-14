@@ -35,6 +35,8 @@ typedef struct
 	int    bridge_guide_count;
 	int    aim_guide_start;
 	int    aim_guide_count;
+	int    chain_guide_start;
+	int    chain_guide_count;
 	int    nummightsee;
 } GPUPortal;
 
@@ -91,6 +93,8 @@ bool GPU_RunPortalFlowRaycast( int sorted_portal_count, const GPUPassConfig *pas
 #define RAY_FLAG_BRIDGED    64
 // Aim through a neighboring opening and project the ray onto the source portal.
 #define RAY_FLAG_AIMED      128
+// Select openings behind a short chain of wide, aligned portals.
+#define RAY_FLAG_CHAIN      256
 
 // Limit the samples in each set per physical portal, shared by both directions.
 #define RAY_MAX_GUIDE_OPENINGS 8

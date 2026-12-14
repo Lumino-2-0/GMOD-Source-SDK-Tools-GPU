@@ -19,8 +19,8 @@
 //
 // Points per portal: centroid + the rings enabled in ringmask (t = 0.9, 0.5 and
 // 0.99 towards the vertices, at most samples_per_portal vertices per ring), projected
-// opening points in the guided passes, opening-aimed rays, or Halton points spread over
-// the whole surface.
+// opening points in the guided passes, rays aimed through nearby or chained openings,
+// or Halton points spread over the whole surface.
 
 #pragma once
 
@@ -36,6 +36,7 @@ static const char g_szRaycastKernelSource[] = R"CLC(
 #define RAY_FLAG_GUIDED     32
 #define RAY_FLAG_BRIDGED    64
 #define RAY_FLAG_AIMED      128
+#define RAY_FLAG_CHAIN      256
 #define RAY_T_INF           1.0e30f
 
 typedef struct
@@ -53,6 +54,8 @@ typedef struct
 	int    bridge_guide_count;
 	int    aim_guide_start;
 	int    aim_guide_count;
+	int    chain_guide_start;
+	int    chain_guide_count;
 	int    nummightsee;
 } GPUPortal;
 
@@ -241,7 +244,8 @@ void RayPoint( __global const float *winding_pts, __global const GPUPortal *gp, 
 
 void RayGuidePoint( __global const float *points, __global const GPUPortal *portal, int flags, int index, float out[3] )
 {
-	const int start = ( flags & RAY_FLAG_AIMED ) ? portal->aim_guide_start :
+	const int start = ( flags & RAY_FLAG_CHAIN ) ? portal->chain_guide_start :
+		( flags & RAY_FLAG_AIMED ) ? portal->aim_guide_start :
 		( flags & RAY_FLAG_BRIDGED ) ? portal->bridge_guide_start : portal->guide_start;
 	__global const float *point = points + (size_t)( start + index ) * 3;
 	out[0] = point[0]; out[1] = point[1]; out[2] = point[2];
@@ -250,9 +254,11 @@ void RayGuidePoint( __global const float *points, __global const GPUPortal *port
 void RayGuidedPoints( __global const float *points, __global const GPUPortal *sp, __global const GPUPortal *dp,
 	const float cs[3], const float cd[3], int nvs, int nvd, int sd, int flags, int ringmask, int r, float a[3], float b[3] )
 {
-	const int gs = ( flags & RAY_FLAG_AIMED ) ? sp->aim_guide_count :
+	const int gs = ( flags & RAY_FLAG_CHAIN ) ? sp->chain_guide_count :
+		( flags & RAY_FLAG_AIMED ) ? sp->aim_guide_count :
 		( flags & RAY_FLAG_BRIDGED ) ? sp->bridge_guide_count : sp->guide_count;
-	const int gd = ( flags & RAY_FLAG_AIMED ) ? dp->aim_guide_count :
+	const int gd = ( flags & RAY_FLAG_CHAIN ) ? dp->chain_guide_count :
+		( flags & RAY_FLAG_AIMED ) ? dp->aim_guide_count :
 		( flags & RAY_FLAG_BRIDGED ) ? dp->bridge_guide_count : dp->guide_count;
 	const int first = gs * ( sd + gd );
 	if ( r < first )
@@ -375,9 +381,11 @@ void RaycastStabKernel(
 		const int ss = halton ? samples_per_portal : 1 + nrings * nvs;
 		const int sd = halton ? samples_per_portal : 1 + nrings * nvd;
 		const int guided = ( flags & RAY_FLAG_GUIDED ) != 0;
-		const int gs = ( flags & RAY_FLAG_AIMED ) ? sp->aim_guide_count :
+		const int gs = ( flags & RAY_FLAG_CHAIN ) ? sp->chain_guide_count :
+			( flags & RAY_FLAG_AIMED ) ? sp->aim_guide_count :
 			( flags & RAY_FLAG_BRIDGED ) ? sp->bridge_guide_count : sp->guide_count;
-		const int gd = ( flags & RAY_FLAG_AIMED ) ? dp->aim_guide_count :
+		const int gd = ( flags & RAY_FLAG_CHAIN ) ? dp->chain_guide_count :
+			( flags & RAY_FLAG_AIMED ) ? dp->aim_guide_count :
 			( flags & RAY_FLAG_BRIDGED ) ? dp->bridge_guide_count : dp->guide_count;
 		const int total = ( flags & RAY_FLAG_AIMED ) ? gs * sd + ss * gd :
 			guided ? gs * ( sd + gd ) + ss * gd : ss * sd;
